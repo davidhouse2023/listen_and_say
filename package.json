@@ -1,0 +1,21 @@
+{
+  "name": "draw-english",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "start": "node server.js",
+    "start:static": "python3 -m http.server 8731",
+    "scenes:eat": "node scripts/compile-eat.mjs",
+    "scenes:shop": "node scripts/compile-shop.mjs",
+    "scenes:go": "node scripts/compile-go.mjs",
+    "scenes:neighbors": "node scripts/compile-neighbors.mjs",
+    "scenes:desk": "node scripts/compile-desk.mjs",
+    "scenes:doctor": "node scripts/compile-doctor.mjs",
+    "scenes:travel": "node scripts/compile-travel.mjs",
+    "scenes:friends": "node scripts/compile-friends.mjs",
+    "scenes:errands": "node scripts/compile-errands.mjs",
+    "scenes:daily": "node scripts/compile-daily.mjs",
+    "scenes:scripted": "node scripts/compile-eat.mjs && node scripts/compile-shop.mjs && node scripts/compile-go.mjs && node scripts/compile-neighbors.mjs && node scripts/compile-desk.mjs && node scripts/compile-doctor.mjs && node scripts/compile-travel.mjs && node scripts/compile-friends.mjs && node scripts/compile-errands.mjs && node scripts/compile-daily.mjs",
+    "voices:apply": "node scripts/apply-scene-voice-plan.mjs && npm run scenes:scripted"
+  }
+}
