@@ -1,6 +1,7 @@
 import { buildScriptPacket } from "./scriptContext.js";
-import { normalizeModelText, stripPunctuationForCompare } from "./textNormalize.js";
+import { englishOnlyLine, normalizeModelText } from "./textNormalize.js";
 import { callNpcTutor, fetchAiHealth, formatTutorError, TutorError } from "./tutor.js";
+import { translateTextsPreserving } from "./translate.js";
 
 /** 控制台查看每轮 NPC 大模型 JSON；不需要时改为 false */
 const LOG_NPC_TUTOR = true;
@@ -17,10 +18,11 @@ function beatAt(scene, index) {
 
 function finishSceneMessages(scene) {
   const bye = String(scene.bye || "Good talk. See you.").trim();
-  return [{ text: bye, zh: "这支签先到这里。" }];
+  const byeZh = String(scene.byeZh || "").trim();
+  return [{ text: bye, zh: byeZh }];
 }
 
-function advanceAfterBeat(scene, beatIndex, beatsCompleted) {
+function advanceAfterBeat(scene, beatIndex, beatsCompleted, { nextNpcLine = "", nextNpcLineZh = "" } = {}) {
   const nextIndex = beatIndex + 1;
   const completed = beatsCompleted + 1;
   if (nextIndex >= scene.turns.length) {
@@ -35,14 +37,18 @@ function advanceAfterBeat(scene, beatIndex, beatsCompleted) {
     };
   }
   const b = scene.turns[nextIndex];
+  const line = String(nextNpcLine || "").trim() || String(b.q || "").trim();
+  if (LOG_NPC_TUTOR && !String(nextNpcLine || "").trim()) {
+    console.info("[口语对对练 NPC] 模型未返回 nextNpcLine，本拍下一问使用剧本 q 兜底");
+  }
   return {
     done: false,
     beatIndex: nextIndex,
     beatsCompleted: completed,
     phase: "question",
     pending: null,
-    aiMessages: [{ text: b.q, zh: b.zh }],
-    speak: [b.q],
+    aiMessages: [{ text: line, zh: String(nextNpcLineZh || "").trim() || b.zh }],
+    speak: [line],
   };
 }
 
@@ -50,7 +56,7 @@ function advanceAfterBeat(scene, beatIndex, beatsCompleted) {
 export function buildRecentHistory(msgs) {
   return (msgs || [])
     .filter((m) => m.who === "me" || m.who === "ai")
-    .slice(-12)
+    .slice(-16)
     .map((m) => ({
       role: m.who === "me" ? "learner" : "npc",
       text: m.text,
@@ -104,9 +110,11 @@ async function tutorOrFallback(payload, scene, beat, unavailableReason = "") {
 }
 
 function normalizeTutorDecision(out, beat, userText, pendingCorrection) {
-  const suggested = normalizeModelText(out.suggested).trim();
-  const npcReply = normalizeModelText(out.npcReply).trim();
+  let hasLanguageIssues = Boolean(out.hasLanguageIssues);
+  let suggested = englishOnlyLine(out.suggested);
+  const npcReply = englishOnlyLine(out.npcReply);
   const npcReplyZh = normalizeModelText(out.npcReplyZh).trim();
+  const nextNpcLine = englishOnlyLine(out.nextNpcLine);
   const notes = Array.isArray(out.notes)
     ? out.notes.slice(0, 3).map((n) =>
         n && typeof n === "object"
@@ -115,18 +123,15 @@ function normalizeTutorDecision(out, beat, userText, pendingCorrection) {
       )
     : [];
 
-  let hasLanguageIssues = Boolean(out.hasLanguageIssues);
+  const hasQuestion = Boolean(out.hasQuestion);
+  if (!hasLanguageIssues && !hasQuestion) {
+    suggested = String(userText || "").trim();
+  }
   let needEnglish = Boolean(out.needEnglish);
   let learnerUnderstands = Boolean(out.learnerUnderstands);
   let advanceBeat = Boolean(out.advanceBeat);
 
-  if (suggested && userText && !pendingCorrection) {
-    if (stripPunctuationForCompare(suggested) !== stripPunctuationForCompare(userText)) {
-      hasLanguageIssues = true;
-    }
-  }
-
-  if (hasLanguageIssues || needEnglish) {
+  if (hasQuestion || hasLanguageIssues || needEnglish) {
     advanceBeat = false;
   } else if (pendingCorrection && learnerUnderstands) {
     advanceBeat = true;
@@ -137,11 +142,13 @@ function normalizeTutorDecision(out, beat, userText, pendingCorrection) {
   return {
     advanceBeat,
     learnerUnderstands,
+    hasQuestion,
     hasLanguageIssues,
     needEnglish,
     suggested,
     npcReply,
     npcReplyZh,
+    nextNpcLine,
     notes,
     words: [],
   };
@@ -173,12 +180,38 @@ function fallbackTutor(payload, scene, beat) {
   const { userText, pendingCorrection } = payload;
   const trait = scene.trait || "warm";
 
+  if (looksLikeQuestion(userText)) {
+    const meaning = beat?.zh || "";
+    const sample = pendingCorrection?.suggested || beat?.model || beat?.hint || "";
+    return {
+      advanceBeat: false,
+      learnerUnderstands: false,
+      hasQuestion: true,
+      hasLanguageIssues: false,
+      needEnglish: false,
+      suggested: sample,
+      npcReply: meaning
+        ? `This line means: ${meaning}. ${sample ? `You can say: ${sample}. ` : ""}What part is still hard?`
+        : sample
+          ? `You can say: ${sample}. What part is still hard?`
+          : "What part is still hard?",
+      npcReplyZh: meaning
+        ? `这句的意思是：${meaning}${sample ? ` 可以说：${sample}。` : "。"}哪里还不清楚？`
+        : sample
+          ? `可以说：${sample}。哪里还不清楚？`
+          : "哪里还不清楚？",
+      notes: [],
+      words: [],
+    };
+  }
+
   if (pendingCorrection) {
     const intent = classifyUnderstanding(userText);
     if (intent === "yes") {
       return {
         advanceBeat: true,
         learnerUnderstands: true,
+        hasQuestion: false,
         hasLanguageIssues: false,
         needEnglish: false,
         suggested: pendingCorrection.suggested || "",
@@ -192,6 +225,7 @@ function fallbackTutor(payload, scene, beat) {
     return {
       advanceBeat: false,
       learnerUnderstands: false,
+      hasQuestion: true,
       hasLanguageIssues: false,
       needEnglish: false,
       suggested: s,
@@ -220,6 +254,7 @@ function fallbackTutor(payload, scene, beat) {
     return {
       advanceBeat: false,
       learnerUnderstands: false,
+      hasQuestion: false,
       hasLanguageIssues: true,
       needEnglish: false,
       suggested,
@@ -234,6 +269,7 @@ function fallbackTutor(payload, scene, beat) {
   return {
     advanceBeat: true,
     learnerUnderstands: true,
+    hasQuestion: false,
     hasLanguageIssues: false,
     needEnglish: false,
     suggested: userText,
@@ -242,6 +278,15 @@ function fallbackTutor(payload, scene, beat) {
     notes: [],
     words: [],
   };
+}
+
+function looksLikeQuestion(text) {
+  const t = String(text || "").trim();
+  if (!t) return false;
+  if (/[?？]/.test(t)) return true;
+  return /什么意思|啥意思|不懂|不明白|不清楚|为什么|怎么说|what does|what is|what's|why |i don't understand|don't understand/i.test(
+    t
+  );
 }
 
 function needEnglishReply(scene, beat, correction) {
@@ -267,56 +312,75 @@ function attachAiError(result, out) {
   return result;
 }
 
-function hasLatinLetters(text) {
-  return /[A-Za-z]/.test(String(text || ""));
-}
-
-/** 纠错：先读中文，再读英文建议。全程同一条 NPC 声线 */
-function npcSpeakQueue(en, zh, suggested, teaching) {
-  if (teaching) {
-    const q = [];
-    if (zh) q.push(zh);
-    const english = hasLatinLetters(en) ? en : suggested;
-    if (english) q.push(english);
-    return q;
-  }
-  if (en) return [en];
-  if (zh) return [zh];
-  return [];
-}
-
-function npcFromTutor(out, { pending, hasLanguageIssues, advanceBeat }) {
+function npcFromTutor(out) {
   const en = String(out.npcReply || "").trim();
   const zh = String(out.npcReplyZh || "").trim();
-  const suggested = String(out.suggested || "").trim();
-  const clarifying =
-    Boolean(pending) && !advanceBeat && !hasLanguageIssues && !out.needEnglish;
-  const teaching = hasLanguageIssues || clarifying;
-  const speak = npcSpeakQueue(en, zh, suggested, teaching);
-
-  if (teaching) {
-    const bubble = zh || en;
-    return {
-      aiMessages: bubble ? [{ text: bubble, zh: en && zh ? en : "" }] : [],
-      speak,
-    };
-  }
-
-  const bubble = en || zh;
+  const text = en || zh;
   return {
-    aiMessages: bubble ? [{ text: bubble, zh: zh && en ? zh : "" }] : [],
-    speak,
+    aiMessages: text ? [{ text: en || zh, zh }] : [],
+    speak: en ? [en] : [],
   };
 }
 
+async function fillZhTranslations(out, { wantZh, signal }) {
+  if (!wantZh || !out) return out;
+  const npcEn = String(out.npcReply || "").trim();
+  const nextEn = String(out.nextNpcLine || "").trim();
+  try {
+    const [npcZh, nextZh] = await translateTextsPreserving([npcEn, nextEn], { signal });
+    if (npcEn && npcZh) out.npcReplyZh = npcZh;
+    if (nextEn && nextZh) out.nextNpcLineZh = nextZh;
+  } catch (err) {
+    if (LOG_NPC_TUTOR) console.warn("[口语对对练] 翻译失败，侧栏中文可能不准", err?.message || err);
+  }
+  return out;
+}
+
+async function zhForEnglishLine(en, { wantZh, signal }) {
+  const text = String(en || "").trim();
+  if (!wantZh || !text) return "";
+  try {
+    const [zh] = await translateTextsPreserving([text], { signal });
+    return zh || "";
+  } catch {
+    return "";
+  }
+}
+
+/** 为气泡补上侧栏中文（已有 zh 的跳过） */
+async function fillMessageTranslations(messages, wantZh, signal) {
+  if (!wantZh || !messages?.length) return;
+  const toSend = [];
+  const indices = [];
+  messages.forEach((m, i) => {
+    if (String(m.zh || "").trim()) return;
+    const text = String(m.text || "").trim();
+    if (!text) return;
+    indices.push(i);
+    toSend.push(text);
+  });
+  if (!toSend.length) return;
+  try {
+    const translated = await translateTextsPreserving(toSend, { signal });
+    indices.forEach((msgIdx, j) => {
+      if (translated[j]) messages[msgIdx].zh = translated[j];
+    });
+  } catch (err) {
+    if (LOG_NPC_TUTOR) console.warn("[口语对对练] 气泡翻译失败", err?.message || err);
+  }
+}
+
 /**
- * 每轮用户输入一律进大模型（失败则本地降级），由模型决定是否纠错、是否听懂、是否进入下一拍。
+ * 每轮用户输入一律进大模型（失败则本地降级）。
+ * 模型结合 recentHistory 与 userText 生成连贯 NPC 回复；推进拍时用 nextNpcLine 自然转述下一问（不照抄剧本 q）。
  */
-export async function handleUserTurn(talk, userText) {
+export async function handleUserTurn(talk, userText, options = {}) {
   const scene = talk.scene;
   const beat = beatAt(scene, talk.beatIndex);
   const packet = buildScriptPacket(scene, talk.beatIndex);
   const useAi = await resolveUseAi(talk);
+  const wantZh = Boolean(options.wantZh);
+  const signal = options.signal;
 
   const base = {
     beatIndex: talk.beatIndex,
@@ -345,15 +409,17 @@ export async function handleUserTurn(talk, userText) {
     talk.aiUnavailableReason
   );
 
+  await fillZhTranslations(out, { wantZh, signal });
+
   if (out.needEnglish && out.correction) {
-    return attachAiError({ ...base, ...needEnglishReply(scene, beat, out.correction) }, out);
+    const need = needEnglishReply(scene, beat, out.correction);
+    const lineEn = need.aiMessages[0]?.text || "";
+    const lineZh = await zhForEnglishLine(lineEn, { wantZh, signal });
+    if (lineZh) need.aiMessages[0].zh = lineZh;
+    return attachAiError({ ...base, ...need }, out);
   }
   if (out.needEnglish) {
-    const fromModel = npcFromTutor(out, {
-      pending: talk.pending,
-      hasLanguageIssues: false,
-      advanceBeat: false,
-    });
+    const fromModel = npcFromTutor(out);
     if (out.tutorSource === "model" && fromModel.speak.length) {
       return attachAiError(
         {
@@ -368,11 +434,12 @@ export async function handleUserTurn(talk, userText) {
     const line = beat?.hint
       ? `Try in English. For example: ${beat.hint}`
       : "Try that in English, please.";
+    const lineZh = await zhForEnglishLine(line, { wantZh, signal });
     return attachAiError(
       {
         ...base,
         pending: talk.pending,
-        aiMessages: [{ text: line, zh: "请用英语回答。" }],
+        aiMessages: [{ text: line, zh: lineZh || "请用英语回答。" }],
         speak: [line],
       },
       out
@@ -380,29 +447,31 @@ export async function handleUserTurn(talk, userText) {
   }
 
   let pending = talk.pending;
-  if (out.hasLanguageIssues) {
+  if (out.hasQuestion || out.hasLanguageIssues) {
     pending = {
       suggested: out.suggested,
       notes: out.notes,
       npcReply: out.npcReply,
+      npcReplyZh: out.npcReplyZh,
+      hasQuestion: Boolean(out.hasQuestion),
     };
   } else if (out.advanceBeat) {
     pending = null;
   }
 
   const fix = out.tutorSource === "model" ? null : grammarFixPayload(out, userText, beat);
-  const npc = npcFromTutor(out, {
-    pending: talk.pending,
-    hasLanguageIssues: out.hasLanguageIssues,
-    advanceBeat: true,
-  });
+  const npc = npcFromTutor(out);
 
   if (out.advanceBeat) {
-    const adv = advanceAfterBeat(scene, talk.beatIndex, talk.beatsCompleted);
+    const adv = advanceAfterBeat(scene, talk.beatIndex, talk.beatsCompleted, {
+      nextNpcLine: out.nextNpcLine,
+      nextNpcLineZh: out.nextNpcLineZh,
+    });
     const aiMessages = [...npc.aiMessages];
     const speak = [...npc.speak];
     aiMessages.push(...adv.aiMessages);
     speak.push(...adv.speak);
+    await fillMessageTranslations(aiMessages, wantZh, signal);
     return attachAiError(
       {
         ...base,
@@ -419,11 +488,8 @@ export async function handleUserTurn(talk, userText) {
     );
   }
 
-  const npcStay = npcFromTutor(out, {
-    pending: talk.pending,
-    hasLanguageIssues: out.hasLanguageIssues,
-    advanceBeat: false,
-  });
+  const npcStay = npcFromTutor(out);
+  await fillMessageTranslations(npcStay.aiMessages, wantZh, signal);
 
   return attachAiError(
     {

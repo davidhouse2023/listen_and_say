@@ -31,6 +31,9 @@ const ZHIPU_BASE_URL =
   process.env.ZHIPU_BASE_URL || "https://open.bigmodel.cn/api/paas/v4/chat/completions";
 const ZHIPU_MODEL = process.env.ZHIPU_MODEL || "glm-4.7-flash";
 const ZHIPU_TEMPERATURE = Number(process.env.ZHIPU_TEMPERATURE ?? 0.4);
+const MYMEMORY_URL = "https://api.mymemory.translated.net/get";
+const MYMEMORY_DE = process.env.MYMEMORY_CONTACT_EMAIL || "";
+const MYMEMORY_MAX_CHARS = 480;
 
 const server = http.createServer(async (req, res) => {
   const url = new URL(req.url || "/", `http://${HOST}:${PORT}`);
@@ -39,6 +42,8 @@ const server = http.createServer(async (req, res) => {
       sendJson(res, 200, {
         ok: true,
         ai: Boolean(ZHIPU_API_KEY),
+        translate: true,
+        translateEngine: "mymemory",
         message: ZHIPU_API_KEY
           ? ""
           : "未配置 ZHIPU_API_KEY：复制 .env.example 为 .env 并填入 Key，然后重启 npm start。",
@@ -47,6 +52,10 @@ const server = http.createServer(async (req, res) => {
     }
     if (req.method === "POST" && url.pathname === "/api/chat") {
       await handleChat(req, res);
+      return;
+    }
+    if (req.method === "POST" && url.pathname === "/api/translate") {
+      await handleTranslate(req, res);
       return;
     }
     if (req.method === "GET" || req.method === "HEAD") {
@@ -90,6 +99,77 @@ function loadEnvFile(filePath) {
   } catch {
     /* 无 .env 时忽略 */
   }
+}
+
+async function handleTranslate(req, res) {
+  const body = await readJsonBody(req);
+  const texts = Array.isArray(body?.texts)
+    ? body.texts.map((t) => String(t || "").trim()).filter(Boolean)
+    : [];
+  if (!texts.length) {
+    sendJson(res, 400, { error: "invalid_body", message: "需要非空 texts 数组" });
+    return;
+  }
+  if (texts.length > 8) {
+    sendJson(res, 400, { error: "invalid_body", message: "单次最多 8 条" });
+    return;
+  }
+
+  try {
+    const translations = await Promise.all(texts.map((t) => translateEnZhMyMemory(t)));
+    sendJson(res, 200, { translations });
+  } catch (err) {
+    sendJson(res, 502, {
+      error: "translate_failed",
+      message: String(err?.message || err),
+    });
+  }
+}
+
+function splitForMyMemory(text, maxLen = MYMEMORY_MAX_CHARS) {
+  const s = String(text || "").trim();
+  if (s.length <= maxLen) return [s];
+  const parts = [];
+  let rest = s;
+  while (rest.length > maxLen) {
+    let cut = rest.lastIndexOf(". ", maxLen);
+    if (cut < maxLen * 0.4) cut = rest.lastIndexOf(" ", maxLen);
+    if (cut < maxLen * 0.4) cut = maxLen;
+    parts.push(rest.slice(0, cut).trim());
+    rest = rest.slice(cut).trim();
+  }
+  if (rest) parts.push(rest);
+  return parts.filter(Boolean);
+}
+
+function cleanMyMemoryTranslated(raw) {
+  return String(raw || "")
+    .replace(/MYMEMORY WARNING[^.]*\./gi, "")
+    .trim();
+}
+
+async function translateEnZhMyMemory(text) {
+  const chunks = splitForMyMemory(text);
+  const out = [];
+  for (const chunk of chunks) {
+    const url = new URL(MYMEMORY_URL);
+    url.searchParams.set("q", chunk);
+    url.searchParams.set("langpair", "en|zh-CN");
+    if (MYMEMORY_DE) url.searchParams.set("de", MYMEMORY_DE);
+
+    const upstreamRes = await fetch(url);
+    const data = await upstreamRes.json().catch(() => ({}));
+    if (!upstreamRes.ok) {
+      throw new Error(data?.responseDetails || `MyMemory HTTP ${upstreamRes.status}`);
+    }
+    if (Number(data?.responseStatus) === 403) {
+      throw new Error(data?.responseDetails || "MyMemory 配额或请求受限");
+    }
+    const piece = cleanMyMemoryTranslated(data?.responseData?.translatedText);
+    if (!piece) throw new Error("MyMemory 返回为空");
+    out.push(piece);
+  }
+  return out.join("");
 }
 
 async function handleChat(req, res) {

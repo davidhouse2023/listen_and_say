@@ -117,6 +117,43 @@ export function utteranceLang(voiceTag) {
   return tag.lang;
 }
 
+/** 同一人设的英语声线和中文声线。英文用英语这条，中文用中文这条。 */
+const BILINGUAL_PERSONAS = {
+  f: ["Flo", "Shelley", "Sandy"],
+  m: ["Eddy", "Reed", "Rocko"],
+};
+
+function personaBase(name) {
+  return String(name || "")
+    .replace(/\s*\(.*\)\s*$/, "")
+    .trim();
+}
+
+function personaVoices(voices, name) {
+  return voices.filter((voice) => personaBase(voice.name) === name);
+}
+
+export function pickUnifiedNpcVoice(voiceTag, opts = {}) {
+  const voices = window.speechSynthesis?.getVoices?.() || [];
+  if (!voices.length) return null;
+
+  const tag = normalizeVoiceTag(voiceTag);
+  const wantEn = utteranceLang(tag).toLowerCase();
+  const gender = tag.startsWith("m-") ? "m" : "f";
+  for (const name of rotatedNames(BILINGUAL_PERSONAS[gender], opts.sceneId)) {
+    const pack = personaVoices(voices, name);
+    const en =
+      pack.find((voice) => voiceLangCode(voice).startsWith(wantEn)) ||
+      pack.find((voice) => voiceLangCode(voice).startsWith("en-gb")) ||
+      pack.find((voice) => voiceLangCode(voice).startsWith("en"));
+    const zh = pack.find((voice) => voiceLangCode(voice).startsWith("zh-cn"));
+    if (en && zh) return { en, zh, persona: name };
+  }
+
+  const fallback = pickBrowserVoice(voiceTag, opts) || pickChineseVoice();
+  return fallback ? { en: fallback, zh: pickChineseVoice() || fallback, persona: "" } : null;
+}
+
 /**
  * @param {string} voiceTag scene.voice
  * @param {{ voiceName?: string, sceneId?: string }} [opts]

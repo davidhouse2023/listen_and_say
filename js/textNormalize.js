@@ -28,6 +28,20 @@ export function textForSpeech(raw) {
   return s.replace(/\s+/g, " ").trim();
 }
 
+/** 模型有时在英文句尾夹中文；展示/朗读用英文部分 */
+export function englishOnlyLine(raw) {
+  const s = normalizeModelText(raw).trim();
+  if (!s) return s;
+  const idx = s.search(/[\u4e00-\u9fff]/);
+  if (idx < 0) return s;
+  const head = s.slice(0, idx).trim().replace(/[—\-–:：]\s*$/, "");
+  if (head.length >= 2) return head;
+  return s
+    .replace(/[\u4e00-\u9fff]+/g, "")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
 /** 比对用户作答时忽略标点差异 */
 export function stripPunctuationForCompare(text) {
   return String(text || "")

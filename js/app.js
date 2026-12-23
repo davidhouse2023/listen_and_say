@@ -23,8 +23,9 @@ import {
   appendPersonalScenes,
 } from "./store.js";
 import { textForSpeech } from "./textNormalize.js";
+import { translateTexts } from "./translate.js";
 import {
-  pickBrowserVoice,
+  pickUnifiedNpcVoice,
   textLooksChinese,
   utteranceLang,
   normalizeVoiceTag,
@@ -126,10 +127,10 @@ function bookEntryMeta(item) {
 }
 
 function wordHtml(text, scene) {
-  return esc(text)
+  return String(text || "")
     .split(/([A-Za-z][A-Za-z'-]*)/g)
     .map((part) => {
-      if (!/^[A-Za-z]/.test(part)) return part;
+      if (!/^[A-Za-z]/.test(part)) return esc(part);
       const hit = vocabHit(part, scene);
       const zh = hit?.zh || "";
       const ipa = hit?.ipa || "";
@@ -596,9 +597,15 @@ function bookHtml() {
 
 function lastAiLine() {
   for (let i = talk.msgs.length - 1; i >= 0; i--) {
-    if (talk.msgs[i].who === "ai") return talk.msgs[i].text;
+    if (talk.msgs[i].who === "ai") return talk.msgs[i];
   }
-  return "";
+  return null;
+}
+
+function displayedSpeakLines(msg) {
+  if (!msg) return [];
+  const text = String(msg.text || "").trim();
+  return text ? [text] : [];
 }
 
 function composerAnswerFieldHtml() {
@@ -676,7 +683,7 @@ function talkHtml() {
   if (!scene) return "";
   const thread = talk.msgs.filter((msg) => msg.who !== "ok").map(msgHtml).join("");
   const drawerOpen = ui.talkDetail;
-  const replayLine = lastAiLine();
+  const replayLine = lastAiLine()?.text || "";
   const detail = talkDetailHtml(scene, { thread });
   const composerLocked = talk.speaking || talk.done || talk.llmBusy;
   return `<div class="talk">
@@ -743,10 +750,48 @@ function pips() {
   return Array.from({ length: total }, (_, i) => `<i class="${i < done ? "on" : ""}"></i>`).join("");
 }
 
+async function ensureThreadZhTranslations() {
+  const targets = [];
+  const texts = [];
+  for (const m of talk.msgs) {
+    if (m.who !== "me" && m.who !== "ai") continue;
+    const text = String(m.text || "").trim();
+    if (!text || String(m.zh || "").trim() || textLooksChinese(text)) continue;
+    targets.push(m);
+    texts.push(text);
+  }
+  if (!texts.length) return;
+  try {
+    const translated = await translateTexts(texts);
+    targets.forEach((m, i) => {
+      if (translated[i]) m.zh = translated[i];
+    });
+    if (ui.view === "talk") render();
+  } catch (err) {
+    console.warn("对话中文翻译失败", err);
+  }
+}
+
+async function attachMsgZhIfNeeded(msg) {
+  if (!store.prefs.zh || !msg) return;
+  const text = String(msg.text || "").trim();
+  if (!text || String(msg.zh || "").trim() || textLooksChinese(text)) return;
+  try {
+    const [zh] = await translateTexts([text]);
+    if (zh) {
+      msg.zh = zh;
+      if (ui.view === "talk") render();
+    }
+  } catch (err) {
+    console.warn("用户句翻译失败", err);
+  }
+}
+
 function msgHtml(msg) {
   const npc = talk.scene?.name || "对方";
   if (msg.who === "me") {
-    return `<article class="log-item log-me"><header class="log-who">我</header><div class="bubble me">${wordHtml(msg.text, talk.scene)}</div></article>`;
+    const zh = store.prefs.zh && msg.zh ? `<span class="zh">${esc(msg.zh)}</span>` : "";
+    return `<article class="log-item log-me"><header class="log-who">我</header><div class="bubble me">${wordHtml(msg.text, talk.scene)}${zh}</div></article>`;
   }
   if (msg.who === "alert") {
     return `<article class="log-item log-alert" role="alert"><header class="log-who">大模型</header><div class="alert-box">${esc(msg.zh || msg.text || "")}</div></article>`;
@@ -785,7 +830,7 @@ const TALK_DONE_PLACEHOLDER = "对话完结啦，你可以挑战其他签或者�
 function answerInputPlaceholder() {
   if (talk.done) return TALK_DONE_PLACEHOLDER;
   const zh = String(currentBeat()?.modelZh || "").trim();
-  if (zh) return `你可以说"${zh}"`;
+  if (zh) return `你可以用英语说"${zh}"`;
   return "用英语回答。短一点也没关系。";
 }
 
@@ -1043,9 +1088,12 @@ function applyScriptTurn(result) {
     remember(result.rememberWords);
   }
 
+  const spoken = [];
   for (const line of result.aiMessages || []) {
     if (!String(line.text || "").trim()) continue;
-    talk.msgs.push({ who: "ai", text: line.text, zh: line.zh || "" });
+    const msg = { who: "ai", text: line.text, zh: line.zh || "" };
+    talk.msgs.push(msg);
+    spoken.push(...displayedSpeakLines(msg));
   }
 
   if (result.countBeat) {
@@ -1065,8 +1113,7 @@ function applyScriptTurn(result) {
     markDone(store, talk.scene.id);
   }
 
-  const lines = (result.speak || []).filter((s) => String(s).trim());
-  if (lines.length) speakLines(lines);
+  if (spoken.length) speakLines(spoken);
   else render();
 }
 
@@ -1087,6 +1134,7 @@ function remember(entries) {
 function onAnswer(text) {
   if (!text || talk.speaking || talk.done || talk.llmBusy) return;
   talk.msgs.push({ who: "me", text });
+  void attachMsgZhIfNeeded(talk.msgs[talk.msgs.length - 1]);
 
   if (sceneIsScripted(talk.scene)) {
     talk.llmBusy = true;
@@ -1094,7 +1142,7 @@ function onAnswer(text) {
     render();
     void (async () => {
       try {
-        const result = await handleUserTurn(talk, text);
+        const result = await handleUserTurn(talk, text, { wantZh: store.prefs.zh });
         applyScriptTurn(result);
       } catch (err) {
         console.error(err);
@@ -1163,19 +1211,80 @@ function onAnswerLegacy(text) {
 
 function pickNpcTtsVoice(scene) {
   if (!scene) return null;
-  const pref = normalizeVoiceTag(scene.voice);
   return (
-    pickBrowserVoice(pref, {
+    pickUnifiedNpcVoice(scene.voice, {
       voiceName: scene.voiceName,
       sceneId: scene.id,
     }) || null
   );
 }
 
+function languageRuns(text) {
+  const src = String(text || "").trim();
+  if (!src) return [];
+  const runs = [];
+  let buf = "";
+  let mode = null;
+  const kind = (ch) => (/[\u4e00-\u9fff]/.test(ch) ? "zh" : /[A-Za-z]/.test(ch) ? "en" : null);
+  for (const ch of src) {
+    const next = kind(ch);
+    if (next && mode && next !== mode) {
+      const spoken = buf.trim();
+      if (spoken) runs.push({ mode, text: spoken });
+      buf = ch;
+      mode = next;
+      continue;
+    }
+    if (next && !mode) mode = next;
+    buf += ch;
+  }
+  const spoken = buf.trim();
+  if (spoken && mode) runs.push({ mode, text: spoken });
+  return runs;
+}
+
 function speechTimeoutMs(spoken, rate, isZh) {
   const len = String(spoken || "").length;
   const per = isZh ? 280 : 95;
   return Math.min(180_000, Math.max(5000, (1500 + len * per) / rate));
+}
+
+/** 长回复按句切开，避免浏览器 TTS 读到一半就停（英文含 . 断句） */
+function splitForSpeech(text) {
+  const src = String(text || "").trim();
+  if (!src) return [];
+  const sentences = src
+    .split(/(?<=[.!?。！？；;\n])/)
+    .map((part) => part.trim())
+    .filter(Boolean);
+  const chunks = [];
+  for (const sentence of sentences.length ? sentences : [src]) {
+    if (sentence.length <= 72) {
+      chunks.push(sentence);
+      continue;
+    }
+    const bits = sentence
+      .split(/(?<=[，,、：:])/)
+      .map((part) => part.trim())
+      .filter(Boolean);
+    let buf = "";
+    for (const bit of bits.length ? bits : [sentence]) {
+      if (buf && (buf + bit).length > 72) {
+        chunks.push(buf);
+        buf = bit;
+      } else {
+        buf += bit;
+      }
+    }
+    if (buf) chunks.push(buf);
+  }
+  return chunks;
+}
+
+function speechPauseMs(text, { betweenLines = false } = {}) {
+  const en = !textLooksChinese(String(text || ""));
+  if (betweenLines) return en ? 520 : 160;
+  return en ? 340 : 90;
 }
 
 let heldUtterance = null;
@@ -1196,10 +1305,11 @@ function speak(text, gen) {
     const rate = speakRate();
     const isZh = textLooksChinese(spoken);
     utter.rate = rate;
-    const voice = talk.ttsVoice || pickNpcTtsVoice(talk.scene);
     const prefLang = utteranceLang(normalizeVoiceTag(talk.scene?.voice));
+    const pack = talk.ttsVoice || pickNpcTtsVoice(talk.scene);
+    const voice = isZh ? pack?.zh || pack?.en : pack?.en || pack?.zh;
     if (voice) utter.voice = voice;
-    utter.lang = isZh ? "zh-CN" : voice?.lang || prefLang;
+    utter.lang = isZh ? voice?.lang || "zh-CN" : voice?.lang || prefLang;
     let ended = false;
     let started = false;
     const finish = () => {
@@ -1239,9 +1349,19 @@ async function speakLines(lines) {
   await new Promise((resolve) => window.setTimeout(resolve, 80));
   for (const line of lines) {
     if (gen !== talk.speakGen) break;
-    await speak(line, gen);
+    const chunks = splitForSpeech(line).flatMap((chunk) => languageRuns(chunk));
+    for (const chunk of chunks) {
+      if (gen !== talk.speakGen) break;
+      await speak(chunk.text, gen);
+      if (gen !== talk.speakGen) break;
+      await new Promise((resolve) =>
+        window.setTimeout(resolve, speechPauseMs(chunk.text, { betweenLines: false }))
+      );
+    }
     if (gen !== talk.speakGen) break;
-    await new Promise((resolve) => window.setTimeout(resolve, 120));
+    await new Promise((resolve) =>
+      window.setTimeout(resolve, speechPauseMs(line, { betweenLines: true }))
+    );
     try {
       window.speechSynthesis?.resume?.();
     } catch {
@@ -1381,11 +1501,15 @@ app.addEventListener("click", (event) => {
     store.prefs.zh = !store.prefs.zh;
     saveState(store);
     render();
+    if (store.prefs.zh) void ensureThreadZhTranslations();
   } else if (act === "hint") fillHintInput();
   else if (act === "mic") toggleMic();
   else if (act === "replay" || act === "replay-last") {
-    const line = act === "replay-last" ? lastAiLine() : node.dataset.text || "";
-    if (line) speakLines([line]);
+    const lines =
+      act === "replay-last"
+        ? displayedSpeakLines(lastAiLine())
+        : [node.dataset.text || ""].filter((s) => String(s).trim());
+    if (lines.length) speakLines(lines);
   } else if (act === "save-word") saveWord(node.dataset.word);
   else if (act === "keep-vocab") keepVocab();
   else if (act === "speak-word") speakLines([node.dataset.word || ""]);
@@ -1396,6 +1520,7 @@ app.addEventListener("click", (event) => {
     ui.speedMenu = false;
     ui.talkDetail = true;
     render();
+    if (store.prefs.zh) void ensureThreadZhTranslations();
   } else if (act === "talk-detail-close") {
     ui.talkDetail = false;
     render();

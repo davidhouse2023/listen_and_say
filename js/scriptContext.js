@@ -1,4 +1,4 @@
-/** 拼装固定剧本上下文，供大模型参考（不代替 turns 推进剧情） */
+/** 拼装场景/拍锚点，供大模型参考（措辞由模型根据对话生成，前端不照抄 q） */
 export function buildScriptPacket(scene, beatIndex) {
   const turns = scene?.turns || [];
   const beat = turns[beatIndex];
@@ -25,7 +25,14 @@ export function buildScriptPacket(scene, beatIndex) {
           hint: beat.hint,
         }
       : null,
-    nextQuestion: next ? next.q : null,
+    nextBeat: next
+      ? {
+          q: next.q,
+          zh: next.zh,
+          model: next.model,
+          hint: next.hint,
+        }
+      : null,
     vocab: (scene.vocab || []).slice(0, 14).map((v) => v.w),
   };
 }
