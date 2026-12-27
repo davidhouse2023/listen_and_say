@@ -124,6 +124,16 @@ function extra(kind, accent) {
   return "";
 }
 
+/** 所有学习者共用的默认头像（未上传自定义图时） */
+export function defaultLearnerAvatarSVG() {
+  return `<svg class="portrait portrait-default" viewBox="0 0 80 80" role="img" aria-hidden="true">
+    <circle cx="40" cy="40" r="38" fill="#e7dcc8"/>
+    <circle cx="40" cy="34" r="14" fill="#d59a72"/>
+    <path d="M18 72c4-16 20-24 22-24s18 8 22 24" fill="#c4845a"/>
+    <circle cx="40" cy="40" r="37" fill="none" stroke="rgba(29,25,21,0.12)" stroke-width="1"/>
+  </svg>`;
+}
+
 export function portraitSVG(scene, speaking) {
   const n = hash(`${scene.id || ""}:${scene.name || ""}`);
   const style = STYLES[scene.look] || "bob";

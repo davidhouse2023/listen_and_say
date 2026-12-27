@@ -60,7 +60,22 @@ Output ONLY one JSON object:
   "notes": [{"zh": string, "word": string?}]
 }`;
 
+let chatCompletionsImpl = null;
+
+/** 服务端练习：注入直连智谱的实现，避免 fetch /api/chat */
+export function installChatCompletions(fn) {
+  chatCompletionsImpl = fn;
+}
+
 export async function chatCompletions(body, { signal, timeoutMs = DEFAULT_TIMEOUT_MS } = {}) {
+  if (chatCompletionsImpl) {
+    try {
+      return await chatCompletionsImpl(body, { signal, timeoutMs });
+    } catch (err) {
+      if (err instanceof TutorError) throw err;
+      throw tutorErrorFromResponse(err?.status || 502, err?.data || { message: err?.message });
+    }
+  }
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), timeoutMs);
   const onAbort = () => ctrl.abort();

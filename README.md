@@ -1,6 +1,6 @@
 # 口语对对练
 
-在浏览器里练英语口语的轻量 Web 应用：摇签抽场景，和带人设的 NPC 角色扮演对话，边说边记生词。无需注册；学习进度保存在本机 `localStorage`。可选通过本机 **8731 同源代理** 调用智谱大模型（Key 仅写在 `.env`，不进浏览器）。
+在浏览器里练英语口语的轻量 Web 应用：摇签抽场景，和带人设的 NPC 角色扮演对话，边说边记生词。打开站点时服务端会创建**游客会话**（Cookie）；点击右上角头像可用账号名和密码注册或登录。账号资料与服务端练习记录保存在 `data/app.sqlite`；生词本和个人场景仍保存在当前浏览器的 `localStorage`。可选通过本机 **8731 同源代理** 调用智谱大模型（Key 仅写在 `.env`，不进浏览器）。
 
 产品需求与规划见 [docs/PRD.md](docs/PRD.md)。
 
@@ -14,6 +14,7 @@
 | **口语教练** | 官方 **scripted** 场景：`dialogue.js` 按 PRD 状态机推进，`tutor.js` 经 `/api/chat` 调智谱纠错（NPC 口播）；未配置 Key 时用 `coach.js` 规则降级。个人场景仍走本地 `planConversationStep`。 |
 | **生词本** | 对话中点击单词或结束后「收下本场景的词」；可标记熟词、删除；数据键名 `draw-english-v1`。 |
 | **个人场景** | 自建简单 JSON 场景，或导入与官方结构相近的文件；与官方场景共用同一套对话与词本逻辑。 |
+| **账号登录** | 从游客状态创建账号名（3–24 位英文、数字或下划线）和至少 8 位密码；已有账号可在头像弹窗登录。密码以 scrypt 哈希保存，注册会保留当前游客账号的服务端练习数据。 |
 
 ## 环境要求
 
@@ -26,6 +27,7 @@
 
 ```bash
 # 在项目根目录
+npm install
 cp .env.example .env
 # 编辑 .env，填入 ZHIPU_API_KEY（要用 AI 纠错时）
 
@@ -35,6 +37,10 @@ npm start
 在 **8731** 端口同时提供：
 
 - 静态页面（`index.html`、`js/*` …）
+- `GET /api/bootstrap` → 游客会话（`de_session` Cookie）+ SQLite 用户
+- `POST /api/auth/register`、`/api/auth/login`、`/api/auth/logout` → 密码账号注册、登录和退出
+- `GET /api/scenes`、`GET /api/scenes/:id` → 官方场景元数据（不含完整剧本 `turns`）
+- `POST /api/practice_sessions`、`POST /api/practice_sessions/:id/turns` → 官方 scripted 练习（对话在服务端）
 - `POST /api/chat` → 转发智谱 [chat/completions](https://open.bigmodel.cn/api/paas/v4/chat/completions)
 - `GET /api/health` → 是否已配置 Key
 
@@ -67,7 +73,9 @@ draw-english/
 ├── css/app.css         # 样式
 ├── js/
 │   ├── app.js          # 界面、路由、对话与语音交互
-│   ├── scenarios.js    # 合并官方场景、词表查询
+│   ├── scenarios.js    # 服务端：合并官方剧本（勿被浏览器 import）
+│   ├── traits.js       # 人物语气文案（前端可用）
+│   ├── scene-lists.js  # 前端：场景/id 与词表查询（无 turns）
 │   ├── arcs.js         # 由场景元数据生成多轮对话脚本
 │   ├── coach.js        # 本地口语反馈与接话逻辑
 │   ├── tutor.js        # 浏览器调用 /api/chat（智谱）
@@ -78,7 +86,7 @@ draw-english/
 │   ├── store.js        # localStorage 读写
 │   ├── personal.js     # 个人场景的创建、规范化与导入
 │   ├── voices.js       # TTS 标签与浏览器声线选择
-│   └── catalog/        # 官方场景运行时数据（按主题分文件）
+│   └── catalog/        # 官方剧本运行时数据（仅 Node 加载；/js/catalog/* 不对浏览器开放）
 │       ├── eat.js
 │       ├── shop.js
 │       ├── go.js
@@ -110,11 +118,13 @@ draw-english/
 - **官方 100 条**：源稿在 `content/scenes/`（10 个大类 × 10 幕，`eat.md` … `daily.md`）。改 Markdown 后运行 `npm run scenes:scripted` 重新生成全部 `js/catalog/*.js`（或单独 `npm run scenes:eat` 等）。每条为 `scripted: true`、**A1**、完整 `turns[]`。
 - **个人场景**仍可用 `arcs.js` 的模板逻辑（`personal.js`）；元数据字段可参考任一条 `catalog/*.js` 导出。
 
-需满足 `scenarios.js` 的 `audit()`（总数 100、标题不重复、每幕至少 4 拍）。改完后刷新页面验证列表与摇签。
+需满足 `scenarios.js` 的 `audit()`（总数 100、标题不重复、每幕至少 4 拍）。改完后重启 `npm start`，在浏览器里验证官方列表、详情与练习（剧本不下发到前端 bundle）。
 
 ## 隐私与网络
 
-- 学习记录、生词本、个人场景：**仅存在本机浏览器**。
+- 账号名、密码哈希、头像和服务端练习数据保存在本机 `data/app.sqlite`；账号名同时作为显示名称。生词本和个人场景当前仍只在本机浏览器，登录不会跨设备同步这些内容。
+- 生词本、个人场景和练过标记保存在本机浏览器；服务端练习分析记录保存在 SQLite。
+- 若在开练前勾选「记录本局练习分析」，幕结束后 transcript 写入服务端 SQLite `practice_attempts`（供后续报告；默认关，切换不记忆到下次开练）。
 - 可选外连：单词音标（dictionaryapi.dev）；开启 AI 时用户练习相关文本经 **本机** `server.js` 转发至智谱（Key 在 `.env`，勿提交 git）。
 - 不使用 AI、不查词典时可离线练习主体功能。
 

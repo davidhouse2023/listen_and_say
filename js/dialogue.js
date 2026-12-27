@@ -378,7 +378,15 @@ export async function handleUserTurn(talk, userText, options = {}) {
   const scene = talk.scene;
   const beat = beatAt(scene, talk.beatIndex);
   const packet = buildScriptPacket(scene, talk.beatIndex);
-  const useAi = await resolveUseAi(talk);
+  let useAi;
+  if (options.useAi !== undefined) {
+    useAi = Boolean(options.useAi);
+    if (!useAi && options.aiUnavailableReason) {
+      talk.aiUnavailableReason = options.aiUnavailableReason;
+    }
+  } else {
+    useAi = await resolveUseAi(talk);
+  }
   const wantZh = Boolean(options.wantZh);
   const signal = options.signal;
 

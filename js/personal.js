@@ -1,5 +1,5 @@
 import { buildTurns } from "./arcs.js";
-import { TRAIT_ZH } from "./scenarios.js";
+import { TRAIT_ZH } from "./traits.js";
 import { normalizeVoiceTag } from "./voices.js";
 
 const ID_PREFIX = "p-";

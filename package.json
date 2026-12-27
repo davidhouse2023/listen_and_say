@@ -2,6 +2,9 @@
   "name": "draw-english",
   "private": true,
   "type": "module",
+  "dependencies": {
+    "better-sqlite3": "^11.10.0"
+  },
   "scripts": {
     "start": "node server.js",
     "start:static": "python3 -m http.server 8731",

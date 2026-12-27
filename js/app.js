@@ -1,5 +1,5 @@
-import { SCENES, sceneFromLists, vocabLookup, TRAIT_ZH, TRAIT_KEYS, TRAIT_SHORT } from "./scenarios.js";
-import { portraitSVG } from "./characters.js";
+import { findSceneById, vocabLookup } from "./scene-lists.js";
+import { defaultLearnerAvatarSVG, portraitSVG } from "./characters.js";
 import { planConversationStep, LANGUAGE_COACH_ENABLED } from "./coach.js";
 import { handleUserTurn } from "./dialogue.js";
 import { sceneIsScripted } from "./scriptContext.js";
@@ -30,20 +30,55 @@ import {
   utteranceLang,
   normalizeVoiceTag,
 } from "./voices.js";
+import {
+  bootstrap,
+  createPracticeSession,
+  fetchPracticeAttemptDetail,
+  fetchPracticeAttempts,
+  fetchSceneDetail,
+  fetchSceneList,
+  patchPracticeSessionAnalysis,
+  patchProfile,
+  postPracticeTurn,
+  uploadAvatar,
+  registerAccount,
+  loginAccount,
+  logoutAccount,
+} from "./api.js";
 
 const app = document.querySelector("#app");
 const store = loadState();
+const SEND_LOGIN_HINT = "登录后可发送";
+const MEMBER_ANALYSIS_HINT = "会员登录可用";
+const BOOK_ADD_LOGIN_HINT = "登录后可加入生词本";
 const ui = {
   view: "home",
   drawing: false,
   scene: null,
   query: "",
-  listTab: "official",
+  listTab: "beginner",
   personalForm: false,
-  listSceneDetail: null,
   returnTo: null,
   talkDetail: false,
   speedMenu: false,
+  /** @type {{ userId: string, kind: string, displayName: string, hasCustomAvatar: boolean, avatarUrl: string | null, syncVersion: number } | null} */
+  server: null,
+  serverBootError: "",
+  profileOpen: false,
+  authMode: "register",
+  authBusy: false,
+  officialScenes: null,
+  sceneDetailId: null,
+  sceneDetailLoad: "idle",
+  sceneDetailData: null,
+  sceneDetailError: "",
+  practiceReports: null,
+  practiceReportsLoad: "idle",
+  practiceReportsError: "",
+  reportId: null,
+  reportDetail: null,
+  reportDetailLoad: "idle",
+  reportDetailError: "",
 };
 
 const talk = freshTalk();
@@ -71,7 +106,83 @@ function freshTalk() {
     aiAvailable: false,
     aiUnavailableReason: "",
     ttsVoice: null,
+    practiceSessionId: null,
+    analysisEnabled: false,
+    /** 服务端练习：当前拍 UI 锚点（hint / modelZh / zh），不含完整 turns */
+    beatAnchor: null,
+    analysisAttemptId: null,
+    /** @type {null | 'analyzing' | 'ready'} */
+    analysisRecordPhase: null,
   };
+}
+
+function userHasSpokenInTalk() {
+  return talk.msgs.some((m) => m.who === "me");
+}
+
+function showTalkAnalysisToggle() {
+  return (
+    talk.practiceSessionId &&
+    !talk.done &&
+    !userHasSpokenInTalk() &&
+    sceneIsScripted(talk.scene) &&
+    !isPersonalScene(talk.scene)
+  );
+}
+
+function talkAnalysisRecordPhase() {
+  if (!talk.practiceSessionId || !sceneIsScripted(talk.scene) || isPersonalScene(talk.scene)) {
+    return "hidden";
+  }
+  if (talk.analysisRecordPhase === "ready" && talk.analysisAttemptId) return "ready";
+  if (talk.analysisRecordPhase === "analyzing") return "analyzing";
+  if (talk.done && talk.analysisEnabled && talk.llmBusy) return "analyzing";
+  if (talk.analysisEnabled && userHasSpokenInTalk() && !talk.done) return "recording";
+  if (showTalkAnalysisToggle()) return "setup";
+  if (talk.analysisEnabled && userHasSpokenInTalk()) return "recording";
+  return "hidden";
+}
+
+function talkAnalysisControlHtml() {
+  const phase = talkAnalysisRecordPhase();
+  if (phase === "hidden") return "";
+
+  if (userLoggedIn() && phase === "ready" && talk.analysisAttemptId) {
+    return `<button type="button" class="ghost tiny analysis-status-btn" data-act="report-view" data-id="${esc(talk.analysisAttemptId)}">查看分析报告</button>`;
+  }
+  if (userLoggedIn() && phase === "analyzing") {
+    return `<span class="analysis-status analysis-status--busy" aria-live="polite" aria-busy="true">练习情况分析中</span>`;
+  }
+  if (userLoggedIn() && phase === "recording") {
+    return `<span class="analysis-status analysis-status--recording">开始记录</span>`;
+  }
+  if (!userLoggedIn() && (phase === "setup" || phase === "recording")) {
+    const label = phase === "recording" ? "开始记录" : "开启本局练习分析";
+    return `<button type="button" class="analysis-switch analysis-switch--inline analysis-switch--locked talk-top-analysis" title="${escAttr(MEMBER_ANALYSIS_HINT)}" data-act="analysis-member-hint">
+    <span class="analysis-switch-title">${esc(label)}</span>
+    <span class="analysis-switch-control">
+      <span class="analysis-switch-input analysis-switch-input--fake" aria-hidden="true"></span>
+      <span class="analysis-switch-track" aria-hidden="true"></span>
+    </span>
+  </button>`;
+  }
+  const checked = talk.analysisEnabled;
+  const label = checked ? "开始记录" : "开启本局练习分析";
+  return `<label class="analysis-switch analysis-switch--inline talk-top-analysis" title="开口前可改；仅本局">
+    <span class="analysis-switch-title">${esc(label)}</span>
+    <span class="analysis-switch-control">
+      <input type="checkbox" class="analysis-switch-input" data-act="analysis-toggle" role="switch" aria-label="${escAttr(label)}" ${checked ? "checked" : ""} />
+      <span class="analysis-switch-track" aria-hidden="true"></span>
+    </span>
+  </label>`;
+}
+
+function goToReportDetail(attemptId) {
+  if (!attemptId) return;
+  ui.view = "reports";
+  closePracticeReportDetail();
+  render();
+  void openPracticeReport(attemptId);
 }
 
 function escAttr(value) {
@@ -95,21 +206,91 @@ function personalScenes() {
   return compilePersonalScenes(store.personalScenes);
 }
 
+function listLookupCtx() {
+  return { personalScenes: personalScenes(), officialScenes: officialCatalog() };
+}
+
+function isPersonalScene(scene) {
+  return Boolean(scene?.id && personalScenes().some((p) => p.id === scene.id));
+}
+
 function resolveScene(id) {
-  return sceneFromLists(id, personalScenes());
+  const official = officialSceneById(id);
+  if (official) return official;
+  return findSceneById(id, listLookupCtx());
+}
+
+function officialCatalog() {
+  return ui.officialScenes?.length ? ui.officialScenes : [];
+}
+
+/** 全部场景列表：当前仅「初级」档（A1） */
+function officialScenesForList() {
+  const all = officialCatalog();
+  if (ui.listTab !== "beginner") return all;
+  return all.filter((s) => {
+    const level = String(s.level || "A1").trim().toUpperCase();
+    return level === "A1" || level === "初级";
+  });
+}
+
+function officialSceneById(id) {
+  const api = ui.officialScenes?.find((s) => s.id === id);
+  if (!api) return null;
+  return {
+    ...api,
+    scripted: Boolean(api.scripted ?? true),
+    arc: "script",
+    vocab: api.vocab || [],
+    turns: [],
+  };
+}
+
+function sceneFromApiMeta(meta, beatCount) {
+  const vocab = (meta.vocab || []).map((item) =>
+    Array.isArray(item)
+      ? { w: item[0], zh: item[1], ipa: item[2] || "" }
+      : { w: item.w, zh: item.zh, ipa: item.ipa || "" }
+  );
+  return {
+    id: meta.id,
+    title: meta.title,
+    titleZh: meta.titleZh,
+    cat: meta.cat,
+    level: meta.level,
+    look: meta.look,
+    voice: meta.voice,
+    trait: meta.trait,
+    traitZh: meta.traitZh,
+    place: meta.place,
+    placeZh: meta.placeZh,
+    name: meta.name,
+    role: meta.role,
+    roleZh: meta.roleZh,
+    goalZh: meta.goalZh,
+    bio: meta.bio,
+    aside: meta.aside,
+    opening: meta.opening,
+    openingZh: meta.openingZh,
+    vocab,
+    scripted: true,
+    arc: "script",
+    beatCount: beatCount ?? meta.beatCount,
+    turns: [],
+  };
 }
 
 function meaning(word, scene) {
-  return vocabHit(word, scene)?.zh || vocabLookup(word, scene?.id, personalScenes())?.zh || "";
+  return vocabHit(word, scene)?.zh || vocabLookup(word, scene?.id, listLookupCtx())?.zh || "";
 }
 
 function wordIpa(word, scene) {
-  return vocabHit(word, scene)?.ipa || vocabLookup(word, scene?.id, personalScenes())?.ipa || "";
+  return vocabHit(word, scene)?.ipa || vocabLookup(word, scene?.id, listLookupCtx())?.ipa || "";
 }
 
 function enrichBookEntry(entry) {
   if ((entry.kind || "word") !== "word") return entry;
-  const hit = vocabLookup(entry.text, entry.sceneId, personalScenes());
+  const hit = vocabLookup(entry.text, entry.sceneId, listLookupCtx());
   return {
     ...entry,
     zh: entry.zh || hit?.zh || "",
@@ -118,7 +299,7 @@ function enrichBookEntry(entry) {
 }
 
 function bookEntryMeta(item) {
-  const hit = vocabLookup(item.text, item.sceneId, personalScenes());
+  const hit = vocabLookup(item.text, item.sceneId, listLookupCtx());
   const ipa = item.ipa || hit?.ipa || "";
   const manual =
     item.note === "本场景的词" || item.note === "你在句子里点过，标成不熟";
@@ -338,10 +519,13 @@ function captureAnswerDraft() {
 function render() {
   hideFloatWordTip();
   if (ui.view === "talk") captureAnswerDraft();
-  if (ui.view === "home") app.innerHTML = homeHtml();
-  else if (ui.view === "list") app.innerHTML = listHtml();
-  else if (ui.view === "book") app.innerHTML = bookHtml();
-  else app.innerHTML = talkHtml();
+  let main = "";
+  if (ui.view === "home") main = homeHtml();
+  else if (ui.view === "list") main = listHtml();
+  else if (ui.view === "book") main = bookHtml();
+  else if (ui.view === "reports") main = reportsHtml();
+  else main = talkHtml();
+  app.innerHTML = main + profileOverlayHtml();
   if (ui.view === "book") {
     requestAnimationFrame(() => hydrateBookPhonetics());
   }
@@ -364,6 +548,93 @@ function hydrateBookPhonetics() {
   });
 }
 
+function userAvatarHtml(server, { title = "" } = {}) {
+  if (!server) return "";
+  const inner = server.avatarUrl
+    ? `<img class="user-avatar-img" src="${escAttr(server.avatarUrl)}" alt="" width="80" height="80" />`
+    : defaultLearnerAvatarSVG();
+  const t = title ? ` title="${escAttr(title)}"` : "";
+  return `<span class="user-chip-avatar"${t} aria-hidden="true">${inner}</span>`;
+}
+
+function userLoggedIn() {
+  return Boolean(ui.server?.loggedIn);
+}
+
+function requireLoginToSend({ toast = true } = {}) {
+  if (userLoggedIn()) return true;
+  if (toast) showToast(SEND_LOGIN_HINT);
+  return false;
+}
+
+function requireLoginToAddWord({ toast = true } = {}) {
+  if (userLoggedIn()) return true;
+  if (toast) showToast(BOOK_ADD_LOGIN_HINT);
+  return false;
+}
+
+function applyServerProfile(data) {
+  if (!data?.userId) return;
+  ui.server = {
+    userId: data.userId,
+    kind: data.kind,
+    username: data.username || "",
+    loggedIn: Boolean(data.loggedIn),
+    displayName: data.displayName || "学习者",
+    hasCustomAvatar: Boolean(data.hasCustomAvatar),
+    avatarUrl: data.avatarUrl || null,
+    syncVersion: data.syncVersion ?? 1,
+  };
+}
+
+function profileOverlayHtml() {
+  if (!ui.profileOpen || !ui.server) return "";
+  const s = ui.server;
+  const guest = s.kind === "guest";
+  const authFields = guest ? `<label class="profile-label" for="auth-password">密码</label>
+      <input class="profile-input" id="auth-password" name="password" type="password" autocomplete="${ui.authMode === "login" ? "current-password" : "new-password"}" minlength="8" maxlength="128" placeholder="至少 8 位" />` : "";
+  return `<div id="profile-overlay" class="profile-overlay" role="dialog" aria-modal="true" aria-labelledby="profile-title">
+    <button type="button" class="profile-backdrop" data-act="profile-close" aria-label="关闭"></button>
+    <div class="profile-card">
+      <h2 id="profile-title" class="profile-title">${guest ? (ui.authMode === "login" ? "登录账号" : "创建账号") : "我的资料"}</h2>
+      <button type="button" class="profile-avatar-btn" data-act="profile-pick-avatar" aria-label="上传头像">
+        ${userAvatarHtml(s, { title: "点击更换头像" })}
+        <span class="profile-avatar-hint">点击头像可更换</span>
+      </button>
+      <input type="file" id="profile-avatar-input" accept="image/jpeg,image/png,image/webp" hidden />
+      <label class="profile-label" for="profile-display-name">账号名</label>
+      <input class="profile-input" id="profile-display-name" name="username" autocomplete="username" maxlength="24" placeholder="3–24 位英文、数字或下划线" value="${escAttr(guest ? "" : (s.username || s.displayName))}" />
+      ${authFields}
+      <p class="profile-note quiet">${guest ? "账号名会同时作为昵称显示。注册后，当前游客的服务端练习数据会保留到新账号。" : `账号名：${esc(s.username || "")}`}</p>
+      <div class="profile-actions">
+        ${guest ? `<button type="button" class="ghost" data-act="auth-mode">${ui.authMode === "login" ? "创建新账号" : "已有账号？登录"}</button>` : `<button type="button" class="ghost" data-act="profile-close">取消</button><button type="button" class="ghost" data-act="auth-logout">退出登录</button>`}
+        <button type="button" class="solid" data-act="${guest ? "auth-submit" : "profile-save"}" ${ui.authBusy ? "disabled" : ""}>${guest ? (ui.authMode === "login" ? "登录" : "注册") : "保存账号名"}</button>
+      </div>
+    </div>
+  </div>`;
+}
+
+function userNavHtml({ compact = false } = {}) {
+  const s = ui.server;
+  if (s) {
+    const kindLabel = s.kind === "guest" ? "游客" : s.kind;
+    if (compact) {
+      return `<button type="button" class="user-chip user-chip--compact user-chip--btn" data-act="profile-open" title="编辑资料">
+        ${userAvatarHtml(s)}
+        <span class="user-chip-name-only">${esc(s.displayName)}</span>
+      </button>`;
+    }
+    return `<button type="button" class="user-chip user-chip--btn" data-act="profile-open" title="${esc(kindLabel)}账号 · 点击编辑资料">
+      ${userAvatarHtml(s)}
+      <span class="user-chip-text"><b>${esc(s.displayName)}</b><span>${esc(kindLabel)}</span></span>
+    </button>`;
+  }
+  if (ui.serverBootError) {
+    return `<div class="user-chip user-chip--warn" title="${esc(ui.serverBootError)}"><span class="user-chip-text"><b>未连线</b><span>请 npm start</span></span></div>`;
+  }
+  return `<div class="user-chip user-chip--pending" aria-busy="true"><span class="user-chip-text"><b>…</b><span>登录中</span></span></div>`;
+}
+
 function homeHtml() {
   const scene = ui.scene;
   return `<div class="home">
@@ -372,6 +643,8 @@ function homeHtml() {
       <nav class="nav">
         <button class="ghost" data-act="list">全部场景</button>
         <button class="ghost" data-act="book">生词本</button>
+        <button class="ghost" data-act="reports">分析报告</button>
+        ${userNavHtml()}
       </nav>
     </header>
     <div class="stage">
@@ -415,43 +688,112 @@ function sceneVocabChipsHtml(scene) {
     .join("");
 }
 
-function sceneDialogueEnHtml(scene) {
-  const npc = scene.name || "Speaker";
-  const turns = scene.turns || [];
-  if (!turns.length) {
-    const bits = [];
-    if (scene.opening) bits.push(`<p class="script-line"><b>${esc(npc)}:</b> ${esc(scene.opening)}</p>`);
-    if (scene.model0) bits.push(`<p class="script-line script-you"><b>You:</b> ${esc(scene.model0)}</p>`);
-    return bits.length ? `<div class="scene-script-en">${bits.join("")}</div>` : `<p class="quiet">—</p>`;
-  }
-  const lines = turns.flatMap((turn) => [
-    `<p class="script-line"><b>${esc(npc)}:</b> ${esc(turn.q)}</p>`,
-    `<p class="script-line script-you"><b>You:</b> ${esc(turn.model)}</p>`,
-  ]);
-  return `<div class="scene-script-en">${lines.join("")}</div>`;
+function sceneDialogueLinesHtml(lines) {
+  if (!lines?.length) return `<p class="quiet">—</p>`;
+  const body = lines
+    .map((line) => {
+      const who = line.role === "learner" ? "You" : esc(line.speaker || "Speaker");
+      const cls = line.role === "learner" ? "script-line script-you" : "script-line";
+      return `<p class="${cls}"><b>${who}:</b> ${esc(line.text)}</p>`;
+    })
+    .join("");
+  return `<div class="scene-script-en">${body}</div>`;
 }
 
-function sceneDetailPanelHtml(scene) {
+function sceneDialogueFromScene(scene) {
+  const npc = scene.name || "Speaker";
+  const turns = scene.turns || [];
+  if (turns.length) {
+    const lines = turns.flatMap((turn) => [
+      { speaker: npc, role: "npc", text: turn.q },
+      { speaker: "You", role: "learner", text: turn.model },
+    ]);
+    return sceneDialogueLinesHtml(lines);
+  }
+  const lines = [
+    scene.opening && { speaker: npc, role: "npc", text: scene.opening },
+    scene.model0 && { speaker: "You", role: "learner", text: scene.model0 },
+  ].filter(Boolean);
+  return sceneDialogueLinesHtml(lines);
+}
+
+function sceneDetailPanelHtmlFromApi(data) {
+  const vocabScene = { vocab: data.vocab || [] };
+  const dialogueBlock =
+    data.canViewDialogue && data.dialogue?.length
+      ? sceneDialogueLinesHtml(data.dialogue)
+      : `<p class="scene-detail-locked">${esc(data.dialogueLockMessage || "对话详情暂不可查看。")}</p>`;
   return `<div class="scene-detail-stack" data-scene-detail>
     <button type="button" class="scene-detail-backdrop" data-act="scene-detail-close" aria-label="关闭"></button>
     <section class="panel scene-detail-panel">
       <button type="button" class="home-panel-close" data-act="scene-detail-close" aria-label="关闭">×</button>
       <div class="result-body scene-detail-body">
-        <h2>${esc(scene.titleZh)}</h2>
+        <h2>${esc(data.titleZh)}</h2>
         <dl class="result-meta">
-          <div><dt>出场人物</dt><dd>${esc(scene.name)}（${esc(scene.roleZh)}）</dd></div>
-          <div><dt>场景</dt><dd>${esc(scene.placeZh)}</dd></div>
-          <div><dt>对话梗概</dt><dd>${esc(scene.goalZh)}</dd></div>
+          <div><dt>出场人物</dt><dd>${esc(data.name)}（${esc(data.roleZh)}）</dd></div>
+          <div><dt>场景</dt><dd>${esc(data.placeZh)}</dd></div>
+          <div><dt>对话梗概</dt><dd>${esc(data.goalZh)}</dd></div>
         </dl>
-        ${scene.vocab?.length ? `<p class="scene-detail-label">场景词汇</p><div class="chips">${sceneVocabChipsHtml(scene)}</div>` : ""}
+        ${data.vocab?.length ? `<p class="scene-detail-label">场景词汇</p><div class="chips">${sceneVocabChipsHtml(vocabScene)}</div>` : ""}
         <p class="scene-detail-label">对话详情</p>
-        ${sceneDialogueEnHtml(scene)}
+        ${dialogueBlock}
       </div>
       <div class="scene-detail-foot">
-        <button type="button" class="solid" data-act="pick" data-id="${esc(scene.id)}">开始练习</button>
+        <button type="button" class="solid" data-act="pick" data-id="${esc(data.id)}">开始练习</button>
       </div>
     </section>
   </div>`;
+}
+
+function sceneDetailPanelHtmlPersonalSimple(scene) {
+  const npc = scene.name || "Speaker";
+  const turns = scene.turns || [];
+  let dialogue;
+  if (turns.length) {
+    dialogue = turns.flatMap((turn) => [
+      { speaker: npc, role: "npc", text: turn.q },
+      { speaker: "You", role: "learner", text: turn.model },
+    ]);
+  } else {
+    dialogue = [
+      scene.opening && { speaker: npc, role: "npc", text: scene.opening },
+      scene.model0 && { speaker: "You", role: "learner", text: scene.model0 },
+    ].filter(Boolean);
+  }
+  return sceneDetailPanelHtmlFromApi({
+    id: scene.id,
+    titleZh: scene.titleZh,
+    name: scene.name,
+    roleZh: scene.roleZh,
+    placeZh: scene.placeZh,
+    goalZh: scene.goalZh,
+    vocab: scene.vocab,
+    canViewDialogue: true,
+    dialogue,
+  });
+}
+
+function sceneDetailOverlayHtml() {
+  if (!ui.sceneDetailId) return "";
+  const personal = personalScenes().find((s) => s.id === ui.sceneDetailId);
+  if (personal) return sceneDetailPanelHtmlPersonalSimple(personal);
+  if (ui.sceneDetailLoad === "loading") {
+    return `<div class="scene-detail-stack" data-scene-detail>
+      <button type="button" class="scene-detail-backdrop" data-act="scene-detail-close" aria-label="关闭"></button>
+      <section class="panel scene-detail-panel scene-detail-panel--loading"><p class="quiet">加载场景详情…</p></section>
+    </div>`;
+  }
+  if (ui.sceneDetailLoad === "error") {
+    return `<div class="scene-detail-stack" data-scene-detail>
+      <button type="button" class="scene-detail-backdrop" data-act="scene-detail-close" aria-label="关闭"></button>
+      <section class="panel scene-detail-panel"><p class="scene-detail-locked">${esc(ui.sceneDetailError)}</p>
+      <button type="button" class="ghost" data-act="scene-detail-close">关闭</button></section>
+    </div>`;
+  }
+  if (ui.sceneDetailLoad === "ready" && ui.sceneDetailData) {
+    return sceneDetailPanelHtmlFromApi(ui.sceneDetailData);
+  }
+  return "";
 }
 
 function sceneCardHtml(scene, { personal = false } = {}) {
@@ -538,28 +880,159 @@ function listPersonalBody(q) {
 
 function listHtml() {
   const q = ui.query.trim().toLowerCase();
-  const official = ui.listTab === "official";
-  const blocks = official ? sceneListBlocks(SCENES, q) : "";
-  const body = official ? blocks || `<p class="empty">没有找到。</p>` : listPersonalBody(q);
-  const subtitle = official ? "点卡片看设定，点右上角「练习」开练" : "自己创建或导入的场景";
-  const detailScene =
-    official && ui.listSceneDetail ? resolveScene(ui.listSceneDetail) : null;
-  const detail = detailScene ? sceneDetailPanelHtml(detailScene) : "";
+  const blocks = sceneListBlocks(officialScenesForList(), q);
+  let body;
+  if (!ui.server) {
+    body = `<p class="empty">请用 npm start 打开站点以加载官方场景。</p>`;
+  } else if (ui.officialScenes === null) {
+    body = `<p class="quiet">加载官方场景…</p>`;
+  } else {
+    body = blocks || `<p class="empty">没有找到。</p>`;
+  }
+  const beginnerTab = ui.listTab === "beginner";
   return `<div class="home">
     <header class="topbar">
-      <div class="brand"><b>全部场景</b><span>${subtitle}</span></div>
-      <button class="ghost" data-act="home">返回</button>
+      <div class="brand"><b>全部场景</b><span>点卡片看设定，点右上角「练习」开练</span></div>
+      <nav class="nav"><button class="ghost" data-act="home">返回</button></nav>
     </header>
     <div class="list-wrap">
-      ${!ui.personalForm ? `<input class="search" data-search placeholder="搜场景、人物、地点" value="${esc(ui.query)}" />` : ""}
+      <input class="search" data-search placeholder="搜场景、人物、地点" value="${esc(ui.query)}" />
       <div class="list-tabs" role="tablist">
-        <button type="button" class="tiny toggle" role="tab" aria-pressed="${official}" data-act="list-tab" data-tab="official">官方</button>
-        <button type="button" class="tiny toggle" role="tab" aria-pressed="${!official}" data-act="list-tab" data-tab="personal">个人</button>
+        <button type="button" class="tiny toggle" role="tab" aria-pressed="${beginnerTab}" data-act="list-tab" data-tab="beginner">初级</button>
       </div>
       ${body}
     </div>
-    ${detail}
+    ${sceneDetailOverlayHtml()}
   </div>`;
+}
+
+function formatReportTime(ms) {
+  if (!ms) return "—";
+  try {
+    return new Date(ms).toLocaleString("zh-CN", {
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+      hour: "2-digit",
+      minute: "2-digit",
+    });
+  } catch {
+    return String(ms);
+  }
+}
+
+function reportDialogueHtml(dialogue) {
+  if (!dialogue?.length) return `<p class="quiet">暂无对话记录。</p>`;
+  return `<div class="report-dialogue">${dialogue
+    .map((line) => {
+      if (line.role === "correction") {
+        const notes = (line.notes || []).map((n) => `<p class="report-fix-note">${esc(n)}</p>`).join("");
+        const from = line.original
+          ? `<p class="report-fix-from">你说的：${esc(line.original)}</p>`
+          : "";
+        return `<article class="report-line report-line-fix"><b>纠错</b>${from}<p class="report-fix-to">建议：${esc(line.text)}</p>${notes}</article>`;
+      }
+      const cls =
+        line.role === "learner" ? "report-line report-line-you" : "report-line report-line-npc";
+      const zh = line.zh ? `<span class="zh">${esc(line.zh)}</span>` : "";
+      return `<article class="${cls}"><b>${esc(line.speaker)}</b><p>${esc(line.text)}</p>${zh}</article>`;
+    })
+    .join("")}</div>`;
+}
+
+function reportDetailBody(data) {
+  return `<div class="report-detail">
+    <h2>${esc(data.titleZh)}</h2>
+    <dl class="result-meta report-stats">
+      <div><dt>练习时间</dt><dd>${esc(formatReportTime(data.finishedAt))}</dd></div>
+      <div><dt>场景人物</dt><dd>${esc(data.name)} · ${esc(data.placeZh)}</dd></div>
+      <div><dt>单词掌握量</dt><dd>${esc(data.wordsMastered)} <span class="quiet">（本局你说过的不同英文词）</span></dd></div>
+      <div><dt>错别字数</dt><dd>${esc(data.typoCharCount)} <span class="quiet">（纠错建议相对原文的编辑距离）</span></dd></div>
+      <div><dt>完成拍数</dt><dd>${esc(data.beatsCompleted)} / ${esc(data.beatCount)}</dd></div>
+    </dl>
+    <h3 class="report-section-title">对话详情</h3>
+    ${reportDialogueHtml(data.dialogue)}
+  </div>`;
+}
+
+function reportsHtml() {
+  const backAct = ui.reportId ? "report-back" : "home";
+  const backLabel = ui.reportId ? "返回列表" : "返回";
+  let body = "";
+  if (!ui.server) {
+    body = `<p class="empty">请用 npm start 打开站点后查看分析报告。</p>`;
+  } else if (ui.reportId) {
+    if (ui.reportDetailLoad === "loading") {
+      body = `<p class="quiet">加载报告…</p>`;
+    } else if (ui.reportDetailLoad === "error") {
+      body = `<p class="empty">${esc(ui.reportDetailError)}</p>`;
+    } else if (ui.reportDetail) {
+      body = reportDetailBody(ui.reportDetail);
+    }
+  } else if (ui.practiceReportsLoad === "loading") {
+    body = `<p class="quiet">加载报告列表…</p>`;
+  } else if (ui.practiceReportsLoad === "error") {
+    body = `<p class="empty">${esc(ui.practiceReportsError)}</p>`;
+  } else if (!ui.practiceReports?.length) {
+    body = `<p class="empty">还没有报告。在官方场景对话页打开「开启本局练习分析」，练完一整幕后会自动保存。</p>`;
+  } else {
+    body = `<ul class="report-list">${ui.practiceReports
+      .map(
+        (item) => `<li>
+      <button type="button" class="report-card" data-act="report-open" data-id="${esc(item.id)}">
+        <b>${esc(item.titleZh)}</b>
+        <span class="quiet">${esc(formatReportTime(item.finishedAt))}</span>
+        <span class="report-card-meta">单词 ${item.wordsMastered} · 错别字 ${item.typoCharCount}</span>
+      </button>
+    </li>`
+      )
+      .join("")}</ul>`;
+  }
+  return `<div class="home">
+    <header class="topbar">
+      <div class="brand"><b>分析报告</b><span>开启分析并完成整幕练习后生成</span></div>
+      <nav class="nav"><button class="ghost" data-act="${backAct}">${backLabel}</button></nav>
+    </header>
+    <div class="book-wrap report-wrap">${body}</div>
+  </div>`;
+}
+
+async function loadPracticeReportsList() {
+  ui.practiceReportsLoad = "loading";
+  ui.practiceReportsError = "";
+  render();
+  try {
+    ui.practiceReports = await fetchPracticeAttempts();
+    ui.practiceReportsLoad = "ready";
+  } catch (err) {
+    ui.practiceReports = null;
+    ui.practiceReportsLoad = "error";
+    ui.practiceReportsError = err?.message || "加载失败";
+  }
+  render();
+}
+
+async function openPracticeReport(id) {
+  ui.reportId = id;
+  ui.reportDetail = null;
+  ui.reportDetailLoad = "loading";
+  ui.reportDetailError = "";
+  render();
+  try {
+    ui.reportDetail = await fetchPracticeAttemptDetail(id);
+    ui.reportDetailLoad = "ready";
+  } catch (err) {
+    ui.reportDetailLoad = "error";
+    ui.reportDetailError = err?.message || "加载失败";
+  }
+  render();
+}
+
+function closePracticeReportDetail() {
+  ui.reportId = null;
+  ui.reportDetail = null;
+  ui.reportDetailLoad = "idle";
+  ui.reportDetailError = "";
 }
 
 function bookHtml() {
@@ -587,7 +1060,7 @@ function bookHtml() {
   return `<div class="home">
     <header class="topbar">
       <div class="brand"><b>生词本</b><span>共 ${words.length} 个词 · 英文、音标、中文释义</span></div>
-      <button class="ghost" data-act="home">返回</button>
+      <nav class="nav"><button class="ghost" data-act="home">返回</button></nav>
     </header>
     <div class="book-wrap">
       ${rows || `<p class="empty">这里还是空的。摇一支签，说错或点一个词，它就会留下。</p>`}
@@ -618,7 +1091,12 @@ function composerAnswerFieldHtml() {
   if (talk.done) {
     return `<input name="answer" class="composer-field composer-field-done" autocomplete="off" placeholder="${esc(TALK_DONE_PLACEHOLDER)}" value="" disabled readonly />`;
   }
-  return `<input name="answer" class="composer-field" autocomplete="off" placeholder="${esc(answerInputPlaceholder())}" value="${escAttr(talk.answerDraft)}" />`;
+  const placeholder = userLoggedIn()
+    ? answerInputPlaceholder()
+    : talk.done
+      ? TALK_DONE_PLACEHOLDER
+      : `${answerInputPlaceholder()}（${SEND_LOGIN_HINT}）`;
+  return `<input name="answer" class="composer-field" autocomplete="off" placeholder="${esc(placeholder)}" value="${escAttr(talk.answerDraft)}" />`;
 }
 
 const SPEAK_RATES = [0.5, 1, 1.5];
@@ -640,19 +1118,6 @@ function speedPickerHtml() {
   </div>`;
 }
 
-function traitPickerHtml(scene) {
-  const active = talk.trait || scene.trait;
-  const options = TRAIT_KEYS.map((key) => {
-    const label =
-      key === scene.trait ? `默认风格（${TRAIT_SHORT[key]}）` : `${TRAIT_SHORT[key]} · ${TRAIT_ZH[key]}`;
-    return `<option value="${key}" ${active === key ? "selected" : ""}>${esc(label)}</option>`;
-  }).join("");
-  return `<section class="trait-pick">
-    <label class="trait-label" for="trait-select">对方风格设置</label>
-    <select id="trait-select" class="trait-select" data-act="pick-trait">${options}</select>
-  </section>`;
-}
-
 function talkDetailHtml(scene, parts) {
   return `<div class="talk-drawer-pane">
       <div class="talk-drawer-head">
@@ -666,7 +1131,6 @@ function talkDetailHtml(scene, parts) {
         <div><dt>场景</dt><dd>${esc(scene.placeZh)}</dd></div>
         <div><dt>对话梗概</dt><dd>${esc(scene.goalZh)}</dd></div>
       </dl>
-      ${traitPickerHtml(scene)}
       <div class="talk-drawer-log">
         <div class="talk-drawer-log-head">
           <span class="quiet">对话记录</span>
@@ -695,6 +1159,7 @@ function talkHtml() {
         </div>
         <div class="pips" aria-label="已完成 ${pipDone()} / ${pipTotal()} 拍">${pips()}</div>
         <div class="talk-top-right">
+          ${talkAnalysisControlHtml()}
           <button type="button" class="ghost tiny" data-act="again">重新开始</button>
           <button type="button" class="ghost tiny" data-act="talk-detail" aria-expanded="${drawerOpen}">对话详情</button>
         </div>
@@ -702,7 +1167,14 @@ function talkHtml() {
       <div class="talk-stage">
         <div class="talk-hero talk-hero-solo">
           <h2 class="talk-name">${esc(scene.name)}</h2>
-          <div class="character talk-portrait ${talk.speaking ? "speaking" : ""}">${portraitSVG(scene, talk.speaking)}</div>
+          <div class="talk-portrait-wrap">
+            ${
+              talk.llmBusy
+                ? `<div class="talk-thinking" aria-live="polite" aria-busy="true" aria-label="思考中"><span class="talk-thinking-dots" aria-hidden="true"><i></i><i></i><i></i></span></div>`
+                : ""
+            }
+            <div class="character talk-portrait ${talk.speaking ? "speaking" : ""} ${talk.llmBusy ? "thinking" : ""}">${portraitSVG(scene, talk.speaking)}</div>
+          </div>
           <div class="talk-hero-actions">
             <button type="button" class="tiny talk-replay" data-act="replay-last" ${replayLine ? "" : "disabled"}>再听一遍</button>
             ${speedPickerHtml()}
@@ -735,7 +1207,9 @@ function talkHtml() {
 }
 
 function pipTotal() {
-  if (sceneIsScripted(talk.scene)) return talk.scene.turns?.length || 1;
+  if (sceneIsScripted(talk.scene)) {
+    return talk.scene.beatCount || talk.scene.turns?.length || 1;
+  }
   return 10;
 }
 
@@ -808,7 +1282,8 @@ function msgHtml(msg) {
 }
 
 function fillHintInput() {
-  const model = String(currentBeat()?.model || "").trim();
+  const beat = currentBeat();
+  const model = String(beat?.userHintEn || beat?.hint || beat?.model || "").trim();
   if (!model) return;
   const input = app.querySelector("input[name=answer]");
   if (!input || input.disabled) return;
@@ -817,28 +1292,84 @@ function fillHintInput() {
   input.focus();
 }
 
+function beatFromServerAnchor(anchor) {
+  if (!anchor) return null;
+  const userHintEn = String(anchor.userHintEn || anchor.hint || "").trim();
+  const userHintZh = String(anchor.userHintZh || anchor.modelZh || "").trim();
+  return {
+    ...anchor,
+    userHintEn,
+    userHintZh,
+    hint: userHintEn,
+    modelZh: userHintZh,
+    model: userHintEn,
+  };
+}
+
+/** 在线官方练习：提示仅来自最近一次开练/回合接口里的 beat */
 function currentBeat() {
   if (sceneIsScripted(talk.scene)) {
-    return talk.scene?.turns?.[talk.beatIndex];
+    if (talk.practiceSessionId) return beatFromServerAnchor(talk.beatAnchor);
+    return talk.scene?.turns?.[talk.beatIndex] || null;
   }
   const index = talk.asked[talk.asked.length - 1];
-  return talk.scene?.turns[index];
+  return talk.scene?.turns?.[index];
+}
+
+function composerZhHintText() {
+  if (talk.done || talk.llmBusy || talk.speaking) return "";
+  const zh = String(currentBeat()?.userHintZh || currentBeat()?.modelZh || "").trim();
+  if (!zh) return "";
+  return `你可以用英语说「${zh}」`;
 }
 
 const TALK_DONE_PLACEHOLDER = "对话完结啦，你可以挑战其他签或者选择重新开始";
 
 function answerInputPlaceholder() {
   if (talk.done) return TALK_DONE_PLACEHOLDER;
-  const zh = String(currentBeat()?.modelZh || "").trim();
-  if (zh) return `你可以用英语说"${zh}"`;
+  const hint = composerZhHintText();
+  if (hint) return hint;
   return "用英语回答。短一点也没关系。";
+}
+
+function closeSceneDetail() {
+  ui.sceneDetailId = null;
+  ui.sceneDetailLoad = "idle";
+  ui.sceneDetailData = null;
+  ui.sceneDetailError = "";
+}
+
+async function openOfficialSceneDetail(id) {
+  ui.sceneDetailId = id;
+  ui.sceneDetailLoad = "loading";
+  ui.sceneDetailData = null;
+  ui.sceneDetailError = "";
+  render();
+  if (!ui.server) {
+    if (ui.sceneDetailId !== id) return;
+    ui.sceneDetailLoad = "error";
+    ui.sceneDetailError = "官方场景详情需通过 npm start 连接服务端。";
+    render();
+    return;
+  }
+  try {
+    const data = await fetchSceneDetail(id);
+    if (ui.sceneDetailId !== id) return;
+    ui.sceneDetailData = data;
+    ui.sceneDetailLoad = "ready";
+  } catch (err) {
+    if (ui.sceneDetailId !== id) return;
+    ui.sceneDetailLoad = "error";
+    ui.sceneDetailError = err?.message || "加载场景详情失败。";
+  }
+  render();
 }
 
 function captureReturnState() {
   return {
     view: ui.view,
     listTab: ui.listTab,
-    listSceneDetail: ui.listSceneDetail,
+    sceneDetailId: ui.sceneDetailId,
     personalForm: ui.personalForm,
     query: ui.query,
     scene: ui.scene,
@@ -855,8 +1386,8 @@ function goBack() {
     show("home");
     return;
   }
-  ui.listTab = back.listTab ?? "official";
-  ui.listSceneDetail = back.listSceneDetail ?? null;
+  ui.listTab = back.listTab === "personal" ? "beginner" : back.listTab ?? "beginner";
+  ui.sceneDetailId = back.sceneDetailId ?? null;
   ui.personalForm = back.personalForm ?? false;
   ui.query = back.query ?? "";
   ui.scene = back.scene ?? null;
@@ -873,9 +1404,16 @@ function show(view) {
   }
   if (view !== "list") {
     ui.personalForm = false;
-    ui.listSceneDetail = null;
+    closeSceneDetail();
+  }
+  if (view !== "reports") {
+    closePracticeReportDetail();
+    ui.practiceReportsLoad = "idle";
   }
   render();
+  if (view === "reports" && ui.server && !ui.reportId) {
+    void loadPracticeReportsList();
+  }
 }
 
 function savePersonalFromForm(form) {
@@ -920,7 +1458,7 @@ async function importPersonalFile(file) {
 }
 
 function pickScene(exceptId) {
-  const pool = SCENES.filter((scene) => scene.id !== exceptId);
+  const pool = officialCatalog().filter((scene) => scene.id !== exceptId);
   return pool[Math.floor(Math.random() * pool.length)];
 }
 
@@ -1025,6 +1563,18 @@ function draw() {
 }
 
 function begin(scene) {
+  if (sceneIsScripted(scene) && !isPersonalScene(scene)) {
+    if (!ui.server) {
+      showToast("官方场景请用 npm start 打开站点后再练习。");
+      return;
+    }
+    void beginScriptedOnline(scene);
+    return;
+  }
+  beginLocal(scene);
+}
+
+function beginLocal(scene) {
   stopSpeaking();
   if (talk.recog) {
     talk.recog.stop();
@@ -1046,10 +1596,55 @@ function begin(scene) {
   talk.aiAvailable = false;
   const opening = scene.turns[0];
   talk.msgs.push({ who: "ai", text: opening.q, zh: opening.zh });
-  ui.listSceneDetail = null;
+  closeSceneDetail();
   ui.view = "talk";
   speakLines([opening.q]);
   void refreshTalkAi({ announce: sceneIsScripted(scene) });
+}
+
+async function beginScriptedOnline(scene) {
+  stopSpeaking();
+  if (talk.recog) {
+    talk.recog.stop();
+    talk.recog = null;
+  }
+  if (ui.view !== "talk") {
+    ui.returnTo = captureReturnState();
+  }
+  Object.assign(talk, freshTalk());
+  ui.scene = scene;
+  closeSceneDetail();
+  ui.view = "talk";
+  talk.llmBusy = true;
+  talk.aiAvailable = false;
+  render();
+  try {
+    const data = await createPracticeSession(scene.id);
+    talk.practiceSessionId = data.practiceSessionId;
+    talk.analysisEnabled = Boolean(data.analysisEnabled);
+    talk.scene = sceneFromApiMeta(data.scene, data.beatCount);
+    talk.trait = talk.scene.trait;
+    talk.ttsVoice = pickNpcTtsVoice(talk.scene);
+    talk.beatIndex = 0;
+    talk.phase = "question";
+    talk.beatsCompleted = 0;
+    talk.pending = null;
+    talk.beatAnchor = data.beat;
+    talk.msgs.push({ who: "ai", text: data.beat.q, zh: data.beat.zh });
+    speakLines([data.beat.q]);
+    await refreshTalkAi({ announce: true });
+    if (store.prefs.zh) void ensureThreadZhTranslations();
+  } catch (err) {
+    console.error(err);
+    talk.msgs.push({
+      who: "alert",
+      zh: err?.message || "无法开始练习，请确认已用 npm start 打开并已登录游客。",
+    });
+    render();
+  } finally {
+    talk.llmBusy = false;
+    if (ui.view === "talk") render();
+  }
 }
 
 async function refreshTalkAi({ announce } = {}) {
@@ -1070,6 +1665,7 @@ function applyScriptTurn(result) {
   talk.beatsCompleted = result.beatsCompleted;
   talk.phase = result.phase;
   talk.pending = result.pending;
+  if (result.beat) talk.beatAnchor = result.beat;
 
   if (result.aiError) {
     talk.msgs.push({ who: "alert", zh: result.aiError });
@@ -1091,7 +1687,13 @@ function applyScriptTurn(result) {
   const spoken = [];
   for (const line of result.aiMessages || []) {
     if (!String(line.text || "").trim()) continue;
-    const msg = { who: "ai", text: line.text, zh: line.zh || "" };
+    let zh = String(line.zh || "").trim();
+    if (!zh && store.prefs.zh && talk.beatAnchor?.zh) {
+      const en = String(line.text || "").trim();
+      const q = String(talk.beatAnchor.q || "").trim();
+      if (en === q || en === String(talk.beatAnchor.hint || "").trim()) zh = talk.beatAnchor.zh;
+    }
+    const msg = { who: "ai", text: line.text, zh };
     talk.msgs.push(msg);
     spoken.push(...displayedSpeakLines(msg));
   }
@@ -1111,6 +1713,20 @@ function applyScriptTurn(result) {
       talk.recog = null;
     }
     markDone(store, talk.scene.id);
+    if (talk.analysisEnabled && result.attemptId) {
+      const attemptId = result.attemptId;
+      talk.analysisAttemptId = attemptId;
+      talk.analysisRecordPhase = "analyzing";
+      render();
+      window.setTimeout(() => {
+        if (talk.analysisAttemptId === attemptId) {
+          talk.analysisRecordPhase = "ready";
+          if (ui.view === "talk") render();
+        }
+      }, 900);
+    } else {
+      talk.analysisRecordPhase = null;
+    }
   }
 
   if (spoken.length) speakLines(spoken);
@@ -1118,6 +1734,7 @@ function applyScriptTurn(result) {
 }
 
 function remember(entries) {
+  if (!requireLoginToAddWord()) return;
   const added = addEntries(
     store,
     entries.map((entry) =>
@@ -1132,9 +1749,37 @@ function remember(entries) {
 }
 
 function onAnswer(text) {
+  if (!requireLoginToSend()) return;
   if (!text || talk.speaking || talk.done || talk.llmBusy) return;
   talk.msgs.push({ who: "me", text });
   void attachMsgZhIfNeeded(talk.msgs[talk.msgs.length - 1]);
+
+  if (sceneIsScripted(talk.scene) && talk.practiceSessionId) {
+    talk.llmBusy = true;
+    talk.answerDraft = "";
+    render();
+    void (async () => {
+      try {
+        const result = await postPracticeTurn(talk.practiceSessionId, {
+          userText: text,
+          wantZh: store.prefs.zh,
+        });
+        applyScriptTurn(result);
+        if (store.prefs.zh) void ensureThreadZhTranslations();
+      } catch (err) {
+        console.error(err);
+        talk.msgs.push({
+          who: "alert",
+          zh: err?.message || formatTutorError(err, { suffix: "请重试或检查终端里的 npm start / .env。" }),
+        });
+        render();
+      } finally {
+        talk.llmBusy = false;
+        render();
+      }
+    })();
+    return;
+  }
 
   if (sceneIsScripted(talk.scene)) {
     talk.llmBusy = true;
@@ -1381,16 +2026,18 @@ function stopSpeaking() {
 }
 
 function keepVocab() {
+  if (!requireLoginToAddWord()) return;
   if (!talk.scene) return;
   remember(talk.scene.vocab.map((item) => ({ kind: "word", text: item.w, zh: item.zh, note: "本场景的词" })));
   render();
 }
 
 function saveWord(word) {
+  if (!requireLoginToAddWord()) return;
   const clean = String(word || "").trim();
   if (!clean) return;
   const scene = talk.scene || ui.scene;
-  const hit = vocabHit(clean, scene) || vocabLookup(clean, scene?.id, personalScenes());
+  const hit = vocabHit(clean, scene) || vocabLookup(clean, scene?.id, listLookupCtx());
   const added = addEntries(
     store,
     [
@@ -1464,22 +2111,44 @@ app.addEventListener("click", (event) => {
   else if (act === "dismiss-draw") dismissDraw();
   else if (act === "back") goBack();
   else if (act === "home") show("home");
-  else if (act === "list") show("list");
+  else if (act === "list") {
+    ui.listTab = "beginner";
+    ui.personalForm = false;
+    show("list");
+  }
   else if (act === "book") show("book");
+  else if (act === "reports") show("reports");
+  else if (act === "report-back") {
+    closePracticeReportDetail();
+    if (ui.practiceReportsLoad !== "ready") void loadPracticeReportsList();
+    else render();
+  } else if (act === "report-open") {
+    void openPracticeReport(node.dataset.id);
+  } else if (act === "report-view") {
+    goToReportDetail(node.dataset.id);
+  }
   else if (act === "start" && ui.scene) begin(ui.scene);
   else if (act === "scene-detail") {
-    ui.listSceneDetail = node.dataset.id;
-    render();
+    const id = node.dataset.id;
+    if (personalScenes().some((s) => s.id === id)) {
+      ui.sceneDetailId = id;
+      ui.sceneDetailLoad = "idle";
+      ui.sceneDetailData = null;
+      ui.sceneDetailError = "";
+      render();
+    } else {
+      void openOfficialSceneDetail(id);
+    }
   } else if (act === "scene-detail-close") {
-    ui.listSceneDetail = null;
+    closeSceneDetail();
     render();
   } else if (act === "pick") {
     const scene = resolveScene(node.dataset.id);
     if (scene) begin(scene);
   } else if (act === "list-tab") {
-    ui.listTab = node.dataset.tab === "personal" ? "personal" : "official";
+    ui.listTab = node.dataset.tab === "beginner" ? "beginner" : "beginner";
     ui.personalForm = false;
-    ui.listSceneDetail = null;
+    closeSceneDetail();
     render();
   } else if (act === "personal-create") {
     ui.listTab = "personal";
@@ -1497,7 +2166,23 @@ app.addEventListener("click", (event) => {
     showToast("已删除");
   }
   else if (act === "again" && talk.scene) begin(talk.scene);
-  else if (act === "zh") {
+  else if (act === "analysis-member-hint") {
+    showToast(MEMBER_ANALYSIS_HINT);
+  } else if (act === "analysis-toggle") {
+    if (!userLoggedIn()) {
+      showToast(MEMBER_ANALYSIS_HINT);
+      return;
+    }
+    if (!showTalkAnalysisToggle() || !talk.practiceSessionId) return;
+    talk.analysisEnabled = node.checked;
+    render();
+    void patchPracticeSessionAnalysis(talk.practiceSessionId, node.checked).catch((err) => {
+      console.warn("[analysis toggle]", err);
+      talk.analysisEnabled = !node.checked;
+      showToast(err?.message || "无法更新分析开关");
+      render();
+    });
+  } else if (act === "zh") {
     store.prefs.zh = !store.prefs.zh;
     saveState(store);
     render();
@@ -1535,6 +2220,25 @@ app.addEventListener("click", (event) => {
     }
     ui.speedMenu = false;
     render();
+  } else if (act === "profile-open") {
+    if (ui.server) {
+      ui.profileOpen = true;
+      render();
+    }
+  } else if (act === "profile-close") {
+    ui.profileOpen = false;
+    render();
+  } else if (act === "profile-pick-avatar") {
+    app.querySelector("#profile-avatar-input")?.click();
+  } else if (act === "profile-save") {
+    void saveProfileName();
+  } else if (act === "auth-mode") {
+    ui.authMode = ui.authMode === "login" ? "register" : "login";
+    render();
+  } else if (act === "auth-submit") {
+    void submitAuth();
+  } else if (act === "auth-logout") {
+    void signOut();
   }
 });
 
@@ -1588,16 +2292,72 @@ app.addEventListener("change", (event) => {
   if (event.target.id === "personal-import-input") {
     importPersonalFile(event.target.files?.[0]);
     event.target.value = "";
-    return;
   }
-  const sel = event.target.closest("select[data-act=pick-trait]");
-  if (!sel) return;
-  const key = sel.value;
-  if (TRAIT_KEYS.includes(key)) {
-    talk.trait = key;
-    render();
+  if (event.target.id === "profile-avatar-input") {
+    const file = event.target.files?.[0];
+    event.target.value = "";
+    if (file) void uploadProfileAvatar(file);
   }
 });
+
+async function saveProfileName() {
+  const input = app.querySelector("#profile-display-name");
+  const name = input?.value ?? "";
+  try {
+    const data = await patchProfile({ displayName: name });
+    applyServerProfile(data);
+    ui.profileOpen = false;
+    showToast("账号名已保存");
+    render();
+  } catch (err) {
+    showToast(err?.message || "保存失败");
+  }
+}
+
+async function submitAuth() {
+  const username = app.querySelector("#profile-display-name")?.value || "";
+  const password = app.querySelector("#auth-password")?.value || "";
+  ui.authBusy = true;
+  render();
+  try {
+    const data = ui.authMode === "login"
+      ? await loginAccount({ username, password })
+      : await registerAccount({ username, password });
+    applyServerProfile(data);
+    ui.profileOpen = false;
+    ui.authBusy = false;
+    showToast(ui.authMode === "login" ? "登录成功" : "账号创建成功");
+    render();
+  } catch (err) {
+    ui.authBusy = false;
+    showToast(err?.message || "操作失败");
+    render();
+  }
+}
+
+async function signOut() {
+  try {
+    const data = await logoutAccount();
+    applyServerProfile(data);
+    ui.authMode = "register";
+    ui.profileOpen = false;
+    showToast("已退出登录");
+    render();
+  } catch (err) {
+    showToast(err?.message || "退出失败");
+  }
+}
+
+async function uploadProfileAvatar(file) {
+  try {
+    const data = await uploadAvatar(file);
+    applyServerProfile(data);
+    showToast("头像已更新");
+    render();
+  } catch (err) {
+    showToast(err?.message || "上传失败");
+  }
+}
 
 app.addEventListener("input", (event) => {
   if (!event.target.matches("[data-search]")) return;
@@ -1611,12 +2371,32 @@ app.addEventListener("input", (event) => {
   }
 });
 
+async function initServerSession() {
+  try {
+    const data = await bootstrap();
+    applyServerProfile(data);
+    ui.serverBootError = "";
+    try {
+      ui.officialScenes = await fetchSceneList();
+    } catch (listErr) {
+      console.warn("[draw-english] scene list", listErr);
+      ui.officialScenes = null;
+    }
+  } catch (err) {
+    ui.server = null;
+    ui.serverBootError =
+      err?.message || "无法连接服务端会话（请用 npm start 打开站点，不要用纯静态服务器）。";
+    console.warn("[draw-english] bootstrap failed", err);
+  }
+}
+
 try {
   window.speechSynthesis?.getVoices?.();
   window.speechSynthesis?.addEventListener?.("voiceschanged", () => {
     if (talk.scene) talk.ttsVoice = pickNpcTtsVoice(talk.scene);
   });
   render();
+  void initServerSession().then(() => render());
 } catch (error) {
   const root = document.querySelector("#app");
   if (root) root.textContent = "页面没有画出来：" + (error && error.message ? error.message : error);
