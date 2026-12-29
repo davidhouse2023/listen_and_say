@@ -7,7 +7,7 @@ import http from "node:http";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { bootstrapPayload, requireUser, resolveGuestUser, registerAccount, loginAccount, logoutAccount } from "./server/auth.js";
+import { bootstrapPayload, isRegisteredUser, requireUser, resolveGuestUser, registerAccount, loginAccount, logoutAccount } from "./server/auth.js";
 import { getSceneDetailForUser, listScenes } from "./server/scenes-api.js";
 import {
   handleGetAvatar,
@@ -19,14 +19,16 @@ import { deleteAttemptForUser, getAttemptDetailForUser, listAttemptsForUser } fr
 import { patchPracticeAnalysis, startPractice, submitTurn } from "./server/practice-service.js";
 import { zhipuChatCompletions } from "./server/zhipu.js";
 import { installChatCompletions } from "./js/tutor.js";
-import { getDb } from "./server/db.js";
+import { getDb, closeDb } from "./server/db.js";
+import { PRODUCTION, PUBLIC_ORIGIN } from "./server/deployment.js";
+import { isSameOriginRequest, publicFilePath, createRateLimiter, readLimitedJson } from "./server/http-security.js";
 
 installChatCompletions((body) => zhipuChatCompletions(body));
 getDb();
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = __dirname;
-const HOST = "127.0.0.1";
+const HOST = process.env.HOST || (PRODUCTION ? "0.0.0.0" : "127.0.0.1");
 const PORT = Number(process.env.PORT || 8731);
 
 const MIME = {
@@ -52,9 +54,39 @@ const MYMEMORY_MAX_CHARS = 480;
 const COOKIE_SECURE =
   process.env.COOKIE_SECURE === "1" || process.env.NODE_ENV === "production";
 
+const apiLimit = createRateLimiter({ max: 240, windowMs: 60000 });
+const authLimit = createRateLimiter({ max: 20, windowMs: 900000 });
+const aiLimit = createRateLimiter({ max: 20, windowMs: 60000 });
+const aiDailyLimit = createRateLimiter({ max: 200, windowMs: 86400000 });
+const globalAiLimit = createRateLimiter({ max: 2000, windowMs: 86400000 });
+
 const server = http.createServer(async (req, res) => {
   const url = new URL(req.url || "/", `http://${HOST}:${PORT}`);
+  res.setHeader("X-Content-Type-Options", "nosniff");
+  res.setHeader("Referrer-Policy", "same-origin");
+  res.setHeader("X-Frame-Options", "DENY");
+  if (PRODUCTION) res.setHeader("Strict-Transport-Security", "max-age=31536000");
   try {
+    if (url.pathname.startsWith("/api/")) {
+      res.setHeader("Cache-Control", "no-store");
+      if (!["GET", "HEAD"].includes(req.method) && !isSameOriginRequest(req, PUBLIC_ORIGIN)) {
+        sendJson(res, 403, { error: "forbidden", message: "不允许跨站请求" });
+        return;
+      }
+      // Do not trust arbitrary X-Forwarded-For headers. The edge IP limit is deliberately conservative.
+      const ip = req.socket.remoteAddress || "unknown";
+      if (url.pathname !== "/api/health" && rateDenied(res, apiLimit(ip))) return;
+      if (/^\/api\/auth\/(login|register)$/.test(url.pathname) && rateDenied(res, authLimit(ip))) return;
+      const expensive = req.method === "POST" && (url.pathname === "/api/chat" || url.pathname === "/api/translate" || /^\/api\/practice_sessions\/[^/]+\/turns$/.test(url.pathname));
+      if (expensive) {
+        const user = requireUser(req);
+        if (!isRegisteredUser(user)) {
+          sendJson(res, 403, { error: "login_required", message: "请登录后使用 AI 与翻译" });
+          return;
+        }
+        if (rateDenied(res, aiLimit(user.id)) || rateDenied(res, aiDailyLimit(user.id)) || rateDenied(res, globalAiLimit("all"))) return;
+      }
+    }
     if (req.method === "GET" && url.pathname === "/api/health") {
       sendJson(res, 200, {
         ok: true,
@@ -162,7 +194,7 @@ const server = http.createServer(async (req, res) => {
       }
       const body = await readJsonBody(req);
       const userText = String(body?.userText ?? "").trim();
-      if (!userText) {
+      if (!userText || userText.length > 4000) {
         sendJson(res, 400, { error: "invalid_body", message: "需要 userText" });
         return;
       }
@@ -186,12 +218,6 @@ const server = http.createServer(async (req, res) => {
       const user = requireUser(req);
       if (!user) {
         sendJson(res, 401, { error: "unauthorized", message: "请先建立会话。" });
-        return;
-      }
-      // Mutation requests must come from this origin; Cookie ownership is checked in SQL.
-      const origin = req.headers.origin;
-      if ((origin && origin !== `http://${req.headers.host}`) || req.headers["sec-fetch-site"] === "cross-site") {
-        sendJson(res, 403, { error: "forbidden", message: "不允许跨站删除报告" });
         return;
       }
       const deleted = deleteAttemptForUser(user, decodeURIComponent(attemptDeleteMatch[1]));
@@ -281,7 +307,8 @@ const server = http.createServer(async (req, res) => {
     sendJson(res, 405, { error: "method_not_allowed" });
   } catch (err) {
     console.error(err);
-    sendJson(res, 500, { error: "internal_error", message: String(err?.message || err) });
+    const status = err?.status || 500;
+    sendJson(res, status, { error: status === 500 ? "internal_error" : "invalid_body", message: status === 500 && PRODUCTION ? "服务暂时不可用" : String(err?.message || err) });
   }
 });
 
@@ -301,6 +328,10 @@ async function handleTranslate(req, res) {
     : [];
   if (!texts.length) {
     sendJson(res, 400, { error: "invalid_body", message: "需要非空 texts 数组" });
+    return;
+  }
+  if (texts.some((text) => text.length > 2000)) {
+    sendJson(res, 400, { error: "invalid_body", message: "每条文本最多 2000 字符" });
     return;
   }
   if (texts.length > 8) {
@@ -350,7 +381,7 @@ async function translateEnZhMyMemory(text) {
     url.searchParams.set("langpair", "en|zh-CN");
     if (MYMEMORY_DE) url.searchParams.set("de", MYMEMORY_DE);
 
-    const upstreamRes = await fetch(url);
+    const upstreamRes = await fetch(url, { signal: AbortSignal.timeout(20000) });
     const data = await upstreamRes.json().catch(() => ({}));
     if (!upstreamRes.ok) {
       throw new Error(data?.responseDetails || `MyMemory HTTP ${upstreamRes.status}`);
@@ -381,7 +412,7 @@ async function handleChat(req, res) {
   }
 
   const upstream = {
-    model: body.model || ZHIPU_MODEL,
+    model: ZHIPU_MODEL,
     messages: body.messages,
     stream: Boolean(body.stream),
     temperature: body.temperature ?? ZHIPU_TEMPERATURE,
@@ -393,7 +424,9 @@ async function handleChat(req, res) {
   if (body.top_p != null) upstream.top_p = body.top_p;
   if (body.request_id) upstream.request_id = body.request_id;
 
+  upstream.max_tokens = Math.max(1, Math.min(2048, Number(body.max_tokens) || 1536));
   const upstreamRes = await fetch(ZHIPU_BASE_URL, {
+    signal: AbortSignal.timeout(60000),
     method: "POST",
     headers: {
       Authorization: `Bearer ${ZHIPU_API_KEY}`,
@@ -408,57 +441,29 @@ async function handleChat(req, res) {
   res.end(text);
 }
 
-/** 官方剧本仅服务端加载；禁止浏览器直接拉 catalog / scenarios */
-function isBlockedClientScript(rel) {
-  const n = rel.replace(/\\/g, "/").toLowerCase();
-  if (n === "/js/scenarios.js") return true;
-  if (n.startsWith("/js/catalog/")) return true;
-  return false;
-}
-
 function serveStatic(req, res, pathname) {
-  let rel = decodeURIComponent(pathname);
-  if (rel === "/") rel = "/index.html";
-  const safe = path.normalize(rel).replace(/^(\.\.(\/|\\|$))+/, "");
-  if (isBlockedClientScript(safe)) {
-    res.statusCode = 404;
-    res.end("Not Found");
-    return;
-  }
-  const filePath = path.join(ROOT, safe);
-  if (!filePath.startsWith(ROOT)) {
-    sendJson(res, 403, { error: "forbidden" });
-    return;
-  }
-  if (!fs.existsSync(filePath) || fs.statSync(filePath).isDirectory()) {
-    res.statusCode = 404;
-    res.end("Not Found");
-    return;
-  }
-  const ext = path.extname(filePath).toLowerCase();
-  res.setHeader("Content-Type", MIME[ext] || "application/octet-stream");
-  if (req.method === "HEAD") {
-    res.end();
-    return;
-  }
-  fs.createReadStream(filePath).pipe(res);
+  const filePath = publicFilePath(ROOT, pathname);
+  if (!filePath) { res.statusCode = 404; res.end("Not Found"); return; }
+  res.setHeader("Content-Type", MIME[path.extname(filePath).toLowerCase()] || "application/octet-stream");
+  if (req.method === "HEAD") { res.end(); return; }
+  const stream = fs.createReadStream(filePath);
+  stream.on("error", () => res.destroy());
+  stream.pipe(res);
 }
 
-function readJsonBody(req) {
-  return new Promise((resolve, reject) => {
-    const chunks = [];
-    req.on("data", (c) => chunks.push(c));
-    req.on("end", () => {
-      try {
-        const raw = Buffer.concat(chunks).toString("utf8");
-        resolve(raw ? JSON.parse(raw) : null);
-      } catch (e) {
-        reject(e);
-      }
-    });
-    req.on("error", reject);
-  });
+function readJsonBody(req) { return readLimitedJson(req); }
+
+function rateDenied(res, retryAfter) {
+  if (!retryAfter) return false;
+  res.setHeader("Retry-After", String(retryAfter));
+  sendJson(res, 429, { error: "rate_limited", message: "请求过于频繁，请稍后重试" });
+  return true;
 }
+
+process.on("SIGTERM", () => {
+  server.close(() => { closeDb(); process.exit(0); });
+  setTimeout(() => process.exit(1), 10000).unref();
+});
 
 function readRawBody(req, maxBytes) {
   return new Promise((resolve, reject) => {

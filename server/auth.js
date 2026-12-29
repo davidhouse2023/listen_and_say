@@ -23,7 +23,9 @@ export function parseCookies(header) {
     if (i === -1) continue;
     const key = part.slice(0, i).trim();
     const val = part.slice(i + 1).trim();
-    if (key) out[key] = decodeURIComponent(val);
+    if (key) {
+      try { out[key] = decodeURIComponent(val); } catch { /* Ignore malformed cookies. */ }
+    }
   }
   return out;
 }
@@ -102,6 +104,7 @@ export function registerAccount(req, res, body, { cookieSecure = false } = {}) {
 export function loginAccount(req, res, body, { cookieSecure = false } = {}) {
   const username = normalizeAccountName(body?.username).username;
   const password = String(body?.password || "");
+  if (password.length < 8 || password.length > 128) return { status: 401, body: { error: "invalid_credentials", message: "账号名或密码不正确。" } };
   const user = findUserByUsername(username);
   let valid = false;
   if (user?.passwordHash) {

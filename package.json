@@ -5,7 +5,9 @@
   "dependencies": {
     "better-sqlite3": "^11.10.0"
   },
+  "engines": { "node": ">=22 <23" },
   "scripts": {
+    "test:deploy": "node --test scripts/test-deployment.mjs",
     "test:reports": "node --test scripts/test-report-delete.mjs",
     "test:book": "node --test scripts/test-book.mjs",
     "start": "node server.js",

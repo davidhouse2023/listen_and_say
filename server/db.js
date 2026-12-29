@@ -3,10 +3,10 @@ import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import Database from "better-sqlite3";
+import { DATA_DIR } from "./deployment.js";
 import { guestDisplayName } from "./guest-profile.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const DATA_DIR = path.join(__dirname, "..", "data");
 const DB_PATH = path.join(DATA_DIR, "app.sqlite");
 const SCHEMA_PATH = path.join(__dirname, "schema.sql");
 const PRACTICE_SCHEMA_PATH = path.join(__dirname, "practice-schema.sql");

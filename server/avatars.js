@@ -1,9 +1,8 @@
 import fs from "node:fs";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
+import { DATA_DIR } from "./deployment.js";
 
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const AVATAR_DIR = path.join(__dirname, "..", "data", "avatars");
+const AVATAR_DIR = path.join(DATA_DIR, "avatars");
 
 const MAX_BYTES = 2 * 1024 * 1024;
 const ALLOWED = new Set(["image/jpeg", "image/png", "image/webp"]);
