@@ -48,12 +48,14 @@ function migrateUsers(conn) {
   if (!names.has("password_hash")) conn.exec("ALTER TABLE users ADD COLUMN password_hash TEXT");
   conn.exec("CREATE UNIQUE INDEX IF NOT EXISTS idx_users_username ON users(username) WHERE username IS NOT NULL");
   conn.exec("UPDATE users SET display_name = username WHERE username IS NOT NULL AND display_name <> username");
+  conn.prepare("UPDATE users SET display_name = ? WHERE kind = 'guest' AND (display_name IS NULL OR display_name <> ?)")
+    .run(guestDisplayName(), guestDisplayName());
   const stale = conn
     .prepare(`SELECT id FROM users WHERE display_name = '' OR display_name IS NULL`)
     .all();
   const upd = conn.prepare(`UPDATE users SET display_name = ? WHERE id = ?`);
   for (const row of stale) {
-    upd.run(guestDisplayName(row.id), row.id);
+    upd.run(guestDisplayName(), row.id);
   }
 }
 
@@ -74,7 +76,7 @@ function rowToUser(row) {
     kind: row.kind,
     username: row.username || "",
     passwordHash: row.password_hash || "",
-    displayName: row.username || row.display_name || guestDisplayName(row.id),
+    displayName: row.kind === "guest" ? guestDisplayName() : row.username || row.display_name || guestDisplayName(),
     hasCustomAvatar: Boolean(row.has_custom_avatar),
     avatarUpdatedAt: row.avatar_updated_at || 0,
     plan: row.plan || "free",
@@ -156,7 +158,7 @@ export function createGuestUser() {
   const conn = ensureDb();
   const id = randomUUID();
   const now = Date.now();
-  const displayName = guestDisplayName(id);
+  const displayName = guestDisplayName();
   conn
     .prepare(
       `INSERT INTO users (id, kind, display_name, has_custom_avatar, avatar_updated_at, sync_version, prefs_json, created_at, updated_at)

@@ -11,6 +11,7 @@ import {
 } from "./db.js";
 import { randomBytes, scryptSync, timingSafeEqual } from "node:crypto";
 import { publicProfile } from "./profile.js";
+import { normalizeAccountName } from "./account-name.js";
 
 const COOKIE_NAME = "de_session";
 
@@ -83,9 +84,10 @@ export function registerAccount(req, res, body, { cookieSecure = false } = {}) {
   const session = getAuthSession(sessionId);
   const guest = session ? getUser(session.userId) : null;
   if (!guest || guest.kind !== "guest") return { status: 409, body: { error: "already_registered", message: "请先退出当前账号，再创建新账号。" } };
-  const username = String(body?.username || "").trim().toLowerCase();
+  const accountName = normalizeAccountName(body?.username);
+  const username = accountName.username;
   const password = String(body?.password || "");
-  if (!/^[a-z0-9_]{3,24}$/.test(username)) return { status: 400, body: { error: "invalid_username", message: "账号名需为 3–24 位英文、数字或下划线。" } };
+  if (!accountName.ok) return { status: 400, body: { error: "invalid_username", message: accountName.message } };
   if (password.length < 8 || password.length > 128) return { status: 400, body: { error: "invalid_password", message: "密码长度需为 8–128 位。" } };
   if (findUserByUsername(username)) return { status: 409, body: { error: "username_taken", message: "这个账号名已被使用。" } };
   const salt = randomBytes(16).toString("hex");
@@ -98,7 +100,7 @@ export function registerAccount(req, res, body, { cookieSecure = false } = {}) {
 }
 
 export function loginAccount(req, res, body, { cookieSecure = false } = {}) {
-  const username = String(body?.username || "").trim().toLowerCase();
+  const username = normalizeAccountName(body?.username).username;
   const password = String(body?.password || "");
   const user = findUserByUsername(username);
   let valid = false;

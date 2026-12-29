@@ -4,16 +4,25 @@ function tokenizeEnglish(text) {
   return String(text || "").match(/[A-Za-z][A-Za-z'-]*/g) || [];
 }
 
-/** 用户发言中去重后的英文词数 */
-export function wordsMasteredCount(transcript) {
+/** 只统计用户发言；NPC 与纠错建议不计入词汇量。 */
+export function userExpressionStats(transcript) {
   const seen = new Set();
+  let wordCount = 0;
+  let turnCount = 0;
   for (const msg of transcript || []) {
     if (msg.who !== "me") continue;
+    turnCount++;
     for (const w of tokenizeEnglish(msg.text)) {
+      wordCount++;
       seen.add(w.toLowerCase());
     }
   }
-  return seen.size;
+  return {
+    userTurnCount: turnCount,
+    userWordCount: wordCount,
+    uniqueWordCount: seen.size,
+    averageWordsPerTurn: turnCount ? Math.round(wordCount / turnCount * 10) / 10 : 0,
+  };
 }
 
 function levenshtein(a, b) {
@@ -35,19 +44,37 @@ function levenshtein(a, b) {
   return row[t];
 }
 
-/** 纠错条目中原文与建议句的编辑距离之和，近似「错别字数」 */
-export function typoCharCount(transcript) {
+/** 逐轮纠错标记与 notes 分类计数是报告的唯一统计来源。 */
+export function correctionStats(transcript) {
+  const userMessages = (transcript || []).filter((msg) => msg.who === "me");
+  let correctionCount = 0;
+  let errorWordCount = 0;
+  let grammarErrorCount = 0;
+  let errorBreakdownAvailable = true;
+  for (const msg of userMessages) {
+    if (msg.correctionDetected !== true) continue;
+    correctionCount++;
+    const counts = msg.errorCounts;
+    if (!Number.isInteger(counts?.wordErrorCount) || !Number.isInteger(counts?.grammarErrorCount)) {
+      errorBreakdownAvailable = false;
+      continue;
+    }
+    errorWordCount += counts.wordErrorCount;
+    grammarErrorCount += counts.grammarErrorCount;
+  }
+  const correctionStatsAvailable = userMessages.length > 0 && userMessages.every((msg) => msg.correctionChecked === true);
+  return { correctionCount, errorWordCount, grammarErrorCount, correctionStatsAvailable, errorBreakdownAvailable: correctionStatsAvailable && errorBreakdownAvailable };
+}
+
+/** 建议句相对用户原句的修改字符数；不等同于拼写错误数。 */
+export function changedCharCount(transcript) {
   let total = 0;
   for (const msg of transcript || []) {
     if (msg.who !== "fix") continue;
     const original = String(msg.original || "").trim();
     const corrected = String(msg.corrected || "").trim();
-    if (!original && !corrected) continue;
+    if (!original || !corrected) continue;
     total += levenshtein(original, corrected);
   }
   return total;
-}
-
-export function correctionCount(transcript) {
-  return (transcript || []).filter((m) => m.who === "fix").length;
 }

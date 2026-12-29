@@ -15,7 +15,7 @@ import {
   handlePostAvatar,
 } from "./server/profile.js";
 import { AVATAR_MAX_BYTES } from "./server/avatars.js";
-import { getAttemptDetailForUser, listAttemptsForUser } from "./server/attempts-api.js";
+import { deleteAttemptForUser, getAttemptDetailForUser, listAttemptsForUser } from "./server/attempts-api.js";
 import { patchPracticeAnalysis, startPractice, submitTurn } from "./server/practice-service.js";
 import { zhipuChatCompletions } from "./server/zhipu.js";
 import { installChatCompletions } from "./js/tutor.js";
@@ -178,6 +178,28 @@ const server = http.createServer(async (req, res) => {
         return;
       }
       sendJson(res, 200, listAttemptsForUser(user));
+      return;
+    }
+    const attemptDeleteMatch =
+      req.method === "DELETE" && url.pathname.match(/^\/api\/me\/practice_attempts\/([^/]+)$/);
+    if (attemptDeleteMatch) {
+      const user = requireUser(req);
+      if (!user) {
+        sendJson(res, 401, { error: "unauthorized", message: "请先建立会话。" });
+        return;
+      }
+      // Mutation requests must come from this origin; Cookie ownership is checked in SQL.
+      const origin = req.headers.origin;
+      if ((origin && origin !== `http://${req.headers.host}`) || req.headers["sec-fetch-site"] === "cross-site") {
+        sendJson(res, 403, { error: "forbidden", message: "不允许跨站删除报告" });
+        return;
+      }
+      const deleted = deleteAttemptForUser(user, decodeURIComponent(attemptDeleteMatch[1]));
+      if (!deleted) {
+        sendJson(res, 404, { error: "not_found", message: "报告不存在或已删除" });
+        return;
+      }
+      sendJson(res, 200, { deleted: true });
       return;
     }
     const attemptDetailMatch =

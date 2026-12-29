@@ -42,6 +42,48 @@ export function englishOnlyLine(raw) {
     .trim();
 }
 
+/** Remove common stage directions and narrator sentences from lines that will be spoken aloud. */
+export function spokenOnlyLine(raw, npcName = "") {
+  let text = normalizeModelText(raw)
+    .replace(/\[[^\]]{0,240}\]|\([^)]{0,240}\)/g, " ")
+    .replace(/\*{1,2}[^*\n]{1,240}\*{1,2}/g, " ")
+    .replace(/\*{1,2}/g, "")
+    .trim();
+  if (!text) return "";
+
+  const escapeRegExp = (value) => value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const name = String(npcName || "").trim();
+  const actors = [
+    name ? escapeRegExp(name) : "",
+    "he",
+    "she",
+    "they",
+    "the (?:npc|character|waiter|waitress|clerk|shopkeeper|doctor|driver|teacher|man|woman|person)",
+    "[A-Z][A-Za-z'-]{1,24}",
+  ].filter(Boolean).join("|");
+  const actions = "waves?|smiles?|nods?|laughs?|chuckles?|shrugs?|bows?|turns?|walks?|leaves?|looks?|points?|gestures?|raises?|takes?|gives?|opens?|closes?|stands?|sits?|reaches?|steps?|moves?|pauses?|winks?|sighs?|grins?|frowns?|blinks?|says?|asks?|replies?|whispers?|shouts?|calls?|continues?|is waving|is smiling|is nodding|is walking|is leaving|is looking|is pointing";
+  const narrationStart = new RegExp(`^(?:${actors})\\s+(?:${actions})\\b`, "i");
+  const sentences = text.split(/(?<=[.!?])\s+|[\r\n]+/).map((part) => part.trim()).filter(Boolean);
+  const spoken = [];
+  for (let sentence of sentences) {
+    const quotes = [...sentence.matchAll(/[“\"]([^”\"]{1,240})[”\"]/g)].map((match) => match[1].trim()).filter(Boolean);
+    if (narrationStart.test(sentence)) {
+      if (quotes.length) spoken.push(...quotes);
+      else {
+        const colon = sentence.indexOf(":");
+        if (colon >= 0 && /\b(?:says?|asks?|replies?|whispers?|shouts?)\b/i.test(sentence.slice(0, colon))) {
+          spoken.push(sentence.slice(colon + 1).trim());
+        }
+      }
+      continue;
+    }
+    sentence = sentence.replace(/^(?:npc|teacher|narrator)\s*:\s*/i, "");
+    if (name) sentence = sentence.replace(new RegExp(`^${escapeRegExp(name)}\\s*:\\s*`, "i"), "");
+    if (sentence) spoken.push(sentence);
+  }
+  return englishOnlyLine(spoken.join(" ").replace(/\s+/g, " ").trim());
+}
+
 /** 比对用户作答时忽略标点差异 */
 export function stripPunctuationForCompare(text) {
   return String(text || "")

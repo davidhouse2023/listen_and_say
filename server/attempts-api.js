@@ -1,6 +1,7 @@
 import { sceneById } from "../js/scenarios.js";
-import { correctionCount, typoCharCount, wordsMasteredCount } from "./attempt-stats.js";
+import { changedCharCount, correctionStats, userExpressionStats } from "./attempt-stats.js";
 import {
+  deletePracticeAttemptForUser,
   getPracticeAttemptForUser,
   listPracticeAttemptsForUser,
 } from "./practice-attempt-db.js";
@@ -26,9 +27,9 @@ function sceneMeta(sceneId) {
 
 function statsForTranscript(transcript) {
   return {
-    wordsMastered: wordsMasteredCount(transcript),
-    typoCharCount: typoCharCount(transcript),
-    correctionCount: correctionCount(transcript),
+    ...userExpressionStats(transcript),
+    changedCharCount: changedCharCount(transcript),
+    ...correctionStats(transcript),
   };
 }
 
@@ -38,7 +39,7 @@ function formatTranscriptForClient(transcript, npcName) {
     .filter((m) => m.who === "me" || m.who === "ai" || m.who === "fix")
     .map((m) => {
       if (m.who === "me") {
-        return { role: "learner", speaker: "You", text: m.text || "", zh: m.zh || "" };
+        return { role: "learner", speaker: "You", text: m.text || "", zh: m.zh || "", correctionChecked: m.correctionChecked === true, correctionDetected: m.correctionDetected === true, suggested: m.suggested || "" };
       }
       if (m.who === "ai") {
         return { role: "npc", speaker: npc, text: m.text || "", zh: m.zh || "" };
@@ -50,6 +51,7 @@ function formatTranscriptForClient(transcript, npcName) {
           text: m.corrected || "",
           original: m.original || "",
           notes: (m.notes || []).map((n) => n.zh).filter(Boolean),
+          errorCounts: m.errorCounts || null,
         };
       }
       return null;
@@ -59,16 +61,15 @@ function formatTranscriptForClient(transcript, npcName) {
 
 function attemptSummary(attempt) {
   const scene = sceneMeta(attempt.sceneId);
-  const stats = statsForTranscript(attempt.transcript);
   return {
+    statsVersion: 3,
     id: attempt.id,
     finishedAt: attempt.finishedAt,
     startedAt: attempt.startedAt,
     ...scene,
     beatsCompleted: attempt.beatsCompleted,
     beatCount: attempt.beatCount,
-    userTurnCount: attempt.userTurnCount,
-    ...stats,
+    ...statsForTranscript(attempt.transcript),
   };
 }
 
@@ -77,14 +78,18 @@ export function listAttemptsForUser(user) {
   return { attempts: attempts.map(attemptSummary) };
 }
 
+export function deleteAttemptForUser(user, id) {
+  return deletePracticeAttemptForUser(getDb(), id, user.id);
+}
+
 export function getAttemptDetailForUser(user, id) {
   const attempt = getPracticeAttemptForUser(getDb(), id, user.id);
   if (!attempt) return null;
   const scene = sceneById(attempt.sceneId);
-  const meta = sceneMeta(attempt.sceneId);
-  const stats = statsForTranscript(attempt.transcript);
   return {
     ...attemptSummary(attempt),
+    roleZh: scene?.roleZh || "",
+    goalZh: scene?.goalZh || "",
     dialogue: formatTranscriptForClient(attempt.transcript, scene?.name),
     transcript: undefined,
   };

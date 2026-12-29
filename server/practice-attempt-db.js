@@ -9,7 +9,9 @@ export function createPracticeAttempt(db, session, { beatCount }) {
   const id = randomUUID();
   const now = Date.now();
   const finishedAt = session.finishedAt || now;
-  const transcript = session.msgs || [];
+  const transcript = (session.msgs || []).filter((msg) => msg.analysisRecorded);
+  const firstUserTurn = transcript.find((msg) => msg.who === "me");
+  const startedAt = firstUserTurn?.recordedAt || session.startedAt;
   c.prepare(
     `INSERT INTO practice_attempts (
       id, practice_session_id, user_id, scene_id, beat_count, beats_completed,
@@ -24,7 +26,7 @@ export function createPracticeAttempt(db, session, { beatCount }) {
     session.beatsCompleted,
     countUserTurns(transcript),
     JSON.stringify(transcript),
-    session.startedAt,
+    startedAt,
     finishedAt,
     now
   );
@@ -61,6 +63,11 @@ function rowToAttempt(row) {
     finishedAt: row.finished_at,
     createdAt: row.created_at,
   };
+}
+
+export function deletePracticeAttemptForUser(db, id, userId) {
+  return db.prepare("DELETE FROM practice_attempts WHERE id = ? AND user_id = ?")
+    .run(id, userId).changes > 0;
 }
 
 export function getPracticeAttemptForUser(db, id, userId) {

@@ -64,6 +64,11 @@ export async function fetchPracticeAttempts() {
   return data.attempts || [];
 }
 
+export async function deletePracticeAttempt(id) {
+  const res = await fetch(`/api/me/practice_attempts/${encodeURIComponent(id)}`, { ...JSON_FETCH, method: "DELETE" });
+  return readJson(res);
+}
+
 export async function fetchPracticeAttemptDetail(id) {
   const res = await fetch(`/api/me/practice_attempts/${encodeURIComponent(id)}`, JSON_FETCH);
   return readJson(res);

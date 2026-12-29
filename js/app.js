@@ -1,3 +1,5 @@
+import { reviewState, selectReviewWords, scheduleReview, createReviewSession, advanceReview, checkReviewSpelling, combinedReviewRating } from "./book-review.js";
+import { rootEntry, rootWords, relatedRootWords } from "./book-roots.js";
 import { findSceneById, vocabLookup } from "./scene-lists.js";
 import { defaultLearnerAvatarSVG, portraitSVG } from "./characters.js";
 import { planConversationStep, LANGUAGE_COACH_ENABLED } from "./coach.js";
@@ -33,6 +35,7 @@ import {
 import {
   bootstrap,
   createPracticeSession,
+  deletePracticeAttempt,
   fetchPracticeAttemptDetail,
   fetchPracticeAttempts,
   fetchSceneDetail,
@@ -52,11 +55,16 @@ const SEND_LOGIN_HINT = "登录后可发送";
 const MEMBER_ANALYSIS_HINT = "会员登录可用";
 const BOOK_ADD_LOGIN_HINT = "登录后可加入生词本";
 const ui = {
+  bookStudy: null,
+  bookReview: null,
+  bookRootStudy: null,
   view: "home",
   drawing: false,
   scene: null,
   query: "",
   listTab: "beginner",
+  sceneCategory: "",
+  categoryFilterOpen: false,
   personalForm: false,
   returnTo: null,
   talkDetail: false,
@@ -65,6 +73,9 @@ const ui = {
   server: null,
   serverBootError: "",
   profileOpen: false,
+  profileNameEditing: false,
+  profileNameDraft: "",
+  profileNameSaving: false,
   authMode: "register",
   authBusy: false,
   officialScenes: null,
@@ -75,6 +86,10 @@ const ui = {
   practiceReports: null,
   practiceReportsLoad: "idle",
   practiceReportsError: "",
+  reportMenu: null,
+  reportDeleting: false,
+  reportQuery: "",
+  reportSort: "desc",
   reportId: null,
   reportDetail: null,
   reportDetailLoad: "idle",
@@ -124,7 +139,6 @@ function showTalkAnalysisToggle() {
   return (
     talk.practiceSessionId &&
     !talk.done &&
-    !userHasSpokenInTalk() &&
     sceneIsScripted(talk.scene) &&
     !isPersonalScene(talk.scene)
   );
@@ -137,9 +151,8 @@ function talkAnalysisRecordPhase() {
   if (talk.analysisRecordPhase === "ready" && talk.analysisAttemptId) return "ready";
   if (talk.analysisRecordPhase === "analyzing") return "analyzing";
   if (talk.done && talk.analysisEnabled && talk.llmBusy) return "analyzing";
-  if (talk.analysisEnabled && userHasSpokenInTalk() && !talk.done) return "recording";
-  if (showTalkAnalysisToggle()) return "setup";
-  if (talk.analysisEnabled && userHasSpokenInTalk()) return "recording";
+  if (talk.analysisEnabled && !talk.done) return "recording";
+  if (talk.done || showTalkAnalysisToggle()) return "setup";
   return "hidden";
 }
 
@@ -156,9 +169,9 @@ function talkAnalysisControlHtml() {
   if (userLoggedIn() && phase === "recording") {
     return `<span class="analysis-status analysis-status--recording">开始记录</span>`;
   }
-  if (!userLoggedIn() && (phase === "setup" || phase === "recording")) {
-    const label = phase === "recording" ? "开始记录" : "开启本局练习分析";
-    return `<button type="button" class="analysis-switch analysis-switch--inline analysis-switch--locked talk-top-analysis" title="${escAttr(MEMBER_ANALYSIS_HINT)}" data-act="analysis-member-hint">
+  if (!userLoggedIn() && phase === "setup") {
+    const label = "开启本局练习分析";
+    return `<button type="button" class="analysis-switch analysis-switch--inline analysis-switch--locked talk-top-analysis" title="${escAttr(MEMBER_ANALYSIS_HINT)}" data-act="analysis-member-hint" ${talk.done ? "disabled" : ""}>
     <span class="analysis-switch-title">${esc(label)}</span>
     <span class="analysis-switch-control">
       <span class="analysis-switch-input analysis-switch-input--fake" aria-hidden="true"></span>
@@ -166,12 +179,12 @@ function talkAnalysisControlHtml() {
     </span>
   </button>`;
   }
-  const checked = talk.analysisEnabled;
-  const label = checked ? "开始记录" : "开启本局练习分析";
-  return `<label class="analysis-switch analysis-switch--inline talk-top-analysis" title="开口前可改；仅本局">
+  const label = "开启本局练习分析";
+  const title = talk.done ? "本局对话已结束，无法再开启练习分析" : "开启后从当前轮次开始记录；仅本局";
+  return `<label class="analysis-switch analysis-switch--inline talk-top-analysis${talk.done ? " analysis-switch--disabled" : ""}" title="${escAttr(title)}">
     <span class="analysis-switch-title">${esc(label)}</span>
     <span class="analysis-switch-control">
-      <input type="checkbox" class="analysis-switch-input" data-act="analysis-toggle" role="switch" aria-label="${escAttr(label)}" ${checked ? "checked" : ""} />
+      <input type="checkbox" class="analysis-switch-input" data-act="analysis-toggle" role="switch" aria-label="${escAttr(label)}" ${talk.analysisEnabled ? "checked" : ""} ${talk.done ? "disabled" : ""} />
       <span class="analysis-switch-track" aria-hidden="true"></span>
     </span>
   </label>`;
@@ -224,14 +237,26 @@ function officialCatalog() {
   return ui.officialScenes?.length ? ui.officialScenes : [];
 }
 
-/** 全部场景列表：当前仅「初级」档（A1） */
+const SCENE_TABS = [
+  { id: "beginner", label: "初级", levels: ["A1", "A2", "初级"] },
+  { id: "intermediate", label: "中级", levels: ["B1", "B2", "中级"] },
+  { id: "advanced", label: "高级", levels: ["C1", "C2", "高级"] },
+  { id: "toefl", label: "托福", levels: ["TOEFL", "托福"] },
+  { id: "ielts", label: "雅思", levels: ["IELTS", "雅思"] },
+];
+
+function sceneTabForLevel(scene) {
+  const level = String(scene.level || "A1").trim().toUpperCase();
+  return SCENE_TABS.find((tab) => tab.levels.includes(level));
+}
+
+function sceneDifficultyLabel(scene) {
+  return sceneTabForLevel(scene)?.label || "未分类";
+}
+
 function officialScenesForList() {
-  const all = officialCatalog();
-  if (ui.listTab !== "beginner") return all;
-  return all.filter((s) => {
-    const level = String(s.level || "A1").trim().toUpperCase();
-    return level === "A1" || level === "初级";
-  });
+  const tab = SCENE_TABS.find((item) => item.id === ui.listTab) || SCENE_TABS[0];
+  return officialCatalog().filter((scene) => sceneTabForLevel(scene)?.id === tab.id);
 }
 
 function officialSceneById(id) {
@@ -303,7 +328,7 @@ function bookEntryMeta(item) {
   const ipa = item.ipa || hit?.ipa || "";
   const manual =
     item.note === "本场景的词" || item.note === "你在句子里点过，标成不熟";
-  const zh = hit?.zh || (manual ? item.zh || "" : "");
+  const zh = hit?.zh || (manual || item.note === "词根词缀学习" ? item.zh || "" : "") || rootEntry(item.text)?.zh || "";
   return { ipa, zh };
 }
 
@@ -517,6 +542,7 @@ function captureAnswerDraft() {
 }
 
 function render() {
+  closeReportMenu();
   hideFloatWordTip();
   if (ui.view === "talk") captureAnswerDraft();
   let main = "";
@@ -527,7 +553,11 @@ function render() {
   else main = talkHtml();
   app.innerHTML = main + profileOverlayHtml();
   if (ui.view === "book") {
-    requestAnimationFrame(() => hydrateBookPhonetics());
+    requestAnimationFrame(() => {
+      hydrateBookPhonetics();
+      app.querySelector("[data-book-answer]:not([readonly])")?.focus({ preventScroll: true });
+      autoSpeakBookWord();
+    });
   }
   if (ui.view === "talk" && ui.talkDetail) {
     requestAnimationFrame(() => {
@@ -580,7 +610,7 @@ function applyServerProfile(data) {
     kind: data.kind,
     username: data.username || "",
     loggedIn: Boolean(data.loggedIn),
-    displayName: data.displayName || "学习者",
+    displayName: data.kind === "guest" ? "游客" : data.displayName || "游客",
     hasCustomAvatar: Boolean(data.hasCustomAvatar),
     avatarUrl: data.avatarUrl || null,
     syncVersion: data.syncVersion ?? 1,
@@ -596,6 +626,7 @@ function profileOverlayHtml() {
   return `<div id="profile-overlay" class="profile-overlay" role="dialog" aria-modal="true" aria-labelledby="profile-title">
     <button type="button" class="profile-backdrop" data-act="profile-close" aria-label="关闭"></button>
     <div class="profile-card">
+      <button type="button" class="profile-close" data-act="profile-close" aria-label="关闭个人资料">×</button>
       <h2 id="profile-title" class="profile-title">${guest ? (ui.authMode === "login" ? "登录账号" : "创建账号") : "我的资料"}</h2>
       <button type="button" class="profile-avatar-btn" data-act="profile-pick-avatar" aria-label="上传头像">
         ${userAvatarHtml(s, { title: "点击更换头像" })}
@@ -603,12 +634,16 @@ function profileOverlayHtml() {
       </button>
       <input type="file" id="profile-avatar-input" accept="image/jpeg,image/png,image/webp" hidden />
       <label class="profile-label" for="profile-display-name">账号名</label>
-      <input class="profile-input" id="profile-display-name" name="username" autocomplete="username" maxlength="24" placeholder="3–24 位英文、数字或下划线" value="${escAttr(guest ? "" : (s.username || s.displayName))}" />
+      <div class="profile-name-row">
+        <input class="profile-input" id="profile-display-name" name="username" autocomplete="username" maxlength="48" placeholder="3–24 个中英文、数字或下划线" value="${escAttr(guest ? "" : ui.profileNameEditing ? ui.profileNameDraft : (s.username || s.displayName))}" ${!guest && (!ui.profileNameEditing || ui.profileNameSaving) ? "readonly" : ""} ${!guest && ui.profileNameEditing ? 'aria-describedby="profile-name-hint"' : ""} />
+        ${guest ? "" : `<button type="button" class="profile-name-edit" data-act="profile-name-edit" ${ui.profileNameEditing || ui.profileNameSaving ? "disabled" : ""}>修改</button>`}
+      </div>
+      ${!guest && ui.profileNameEditing ? `<p id="profile-name-hint" class="profile-note quiet" aria-live="polite">${ui.profileNameSaving ? "正在保存…" : "修改后按回车保存"}</p>` : ""}
       ${authFields}
-      <p class="profile-note quiet">${guest ? "账号名会同时作为昵称显示。注册后，当前游客的服务端练习数据会保留到新账号。" : `账号名：${esc(s.username || "")}`}</p>
+      ${guest ? `<p class="profile-note quiet">账号名会同时作为昵称显示。注册后，当前游客的服务端练习数据会保留到新账号。</p>` : ""}
       <div class="profile-actions">
-        ${guest ? `<button type="button" class="ghost" data-act="auth-mode">${ui.authMode === "login" ? "创建新账号" : "已有账号？登录"}</button>` : `<button type="button" class="ghost" data-act="profile-close">取消</button><button type="button" class="ghost" data-act="auth-logout">退出登录</button>`}
-        <button type="button" class="solid" data-act="${guest ? "auth-submit" : "profile-save"}" ${ui.authBusy ? "disabled" : ""}>${guest ? (ui.authMode === "login" ? "登录" : "注册") : "保存账号名"}</button>
+        ${guest ? `<button type="button" class="ghost" data-act="auth-mode">${ui.authMode === "login" ? "创建新账号" : "已有账号？登录"}</button>
+        <button type="button" class="solid" data-act="auth-submit" ${ui.authBusy ? "disabled" : ""}>${ui.authMode === "login" ? "登录" : "注册"}</button>` : `<button type="button" class="ghost" data-act="auth-logout">退出登录</button>`}
       </div>
     </div>
   </div>`;
@@ -617,16 +652,8 @@ function profileOverlayHtml() {
 function userNavHtml({ compact = false } = {}) {
   const s = ui.server;
   if (s) {
-    const kindLabel = s.kind === "guest" ? "游客" : s.kind;
-    if (compact) {
-      return `<button type="button" class="user-chip user-chip--compact user-chip--btn" data-act="profile-open" title="编辑资料">
-        ${userAvatarHtml(s)}
-        <span class="user-chip-name-only">${esc(s.displayName)}</span>
-      </button>`;
-    }
-    return `<button type="button" class="user-chip user-chip--btn" data-act="profile-open" title="${esc(kindLabel)}账号 · 点击编辑资料">
+    return `<button type="button" class="user-chip user-chip--avatar-only${compact ? " user-chip--compact" : ""} user-chip--btn" data-act="profile-open" title="编辑资料" aria-label="编辑个人资料">
       ${userAvatarHtml(s)}
-      <span class="user-chip-text"><b>${esc(s.displayName)}</b><span>${esc(kindLabel)}</span></span>
     </button>`;
   }
   if (ui.serverBootError) {
@@ -635,18 +662,29 @@ function userNavHtml({ compact = false } = {}) {
   return `<div class="user-chip user-chip--pending" aria-busy="true"><span class="user-chip-text"><b>…</b><span>登录中</span></span></div>`;
 }
 
+const PRIMARY_TABS = [
+  { id: "home", label: "首页" },
+  { id: "list", label: "场景" },
+  { id: "book", label: "生词本" },
+  { id: "reports", label: "报告" },
+];
+
+function primaryTabsHtml(active) {
+  return `<nav class="main-tabs" aria-label="主导航">${PRIMARY_TABS.map((tab, i) => `${i ? '<span class="main-tabs-separator" aria-hidden="true">｜</span>' : ""}<button type="button" class="main-tab ${active === tab.id ? "main-tab--active" : ""}" data-act="${tab.id}" ${active === tab.id ? 'aria-current="page"' : ""}>${tab.label}</button>`).join("")}</nav>`;
+}
+
+function pageHeader(title, subtitle, active) {
+  return `<header class="topbar">
+    <div class="brand"><b>${title}</b><span>${subtitle}</span></div>
+    ${primaryTabsHtml(active)}
+    <nav class="nav">${userNavHtml()}</nav>
+  </header>`;
+}
+
 function homeHtml() {
   const scene = ui.scene;
   return `<div class="home">
-    <header class="topbar">
-      <div class="brand"><b>听你说</b><span>摇一支，开口说，练起来</span></div>
-      <nav class="nav">
-        <button class="ghost" data-act="list">全部场景</button>
-        <button class="ghost" data-act="book">生词本</button>
-        <button class="ghost" data-act="reports">分析报告</button>
-        ${userNavHtml()}
-      </nav>
-    </header>
+    ${pageHeader("听你说", "摇一支，开口说，练起来", "home")}
     <div class="stage">
       <div class="table"></div>
       <div class="tube-block">
@@ -664,7 +702,7 @@ function homeHtml() {
 }
 
 function resultHtml(scene) {
-  return `<div class="kicker"><span class="pill">${esc(scene.cat)}签</span><span class="result-level">难度：${esc(scene.level)}</span></div>
+  return `<div class="kicker"><span class="pill">${esc(scene.cat)}签</span><span class="result-level">难度：${esc(sceneDifficultyLabel(scene))}</span></div>
     <div class="result">
       <div>${portraitSVG(scene, false)}</div>
       <div class="result-body">
@@ -880,25 +918,33 @@ function listPersonalBody(q) {
 
 function listHtml() {
   const q = ui.query.trim().toLowerCase();
-  const blocks = sceneListBlocks(officialScenesForList(), q);
+  const tabScenes = officialScenesForList();
+  const categories = [...new Set(tabScenes.map((scene) => scene.cat || "其他"))];
+  const selectedCategory = categories.includes(ui.sceneCategory) ? ui.sceneCategory : "";
+  const blocks = sceneListBlocks(tabScenes.filter((scene) => !selectedCategory || (scene.cat || "其他") === selectedCategory), q);
   let body;
   if (!ui.server) {
     body = `<p class="empty">请用 npm start 打开站点以加载官方场景。</p>`;
   } else if (ui.officialScenes === null) {
     body = `<p class="quiet">加载官方场景…</p>`;
   } else {
-    body = blocks || `<p class="empty">没有找到。</p>`;
+    body = blocks || `<p class="empty">${q || selectedCategory ? "没有找到匹配的场景。" : "这个分类暂时没有场景。"}</p>`;
   }
-  const beginnerTab = ui.listTab === "beginner";
   return `<div class="home">
-    <header class="topbar">
-      <div class="brand"><b>全部场景</b><span>点卡片看设定，点右上角「练习」开练</span></div>
-      <nav class="nav"><button class="ghost" data-act="home">返回</button></nav>
-    </header>
+    ${pageHeader("全部场景", "点卡片看设定，点「练习」开练", "list")}
     <div class="list-wrap">
-      <input class="search" data-search placeholder="搜场景、人物、地点" value="${esc(ui.query)}" />
       <div class="list-tabs" role="tablist">
-        <button type="button" class="tiny toggle" role="tab" aria-pressed="${beginnerTab}" data-act="list-tab" data-tab="beginner">初级</button>
+        ${SCENE_TABS.map((tab) => `<button type="button" class="tiny toggle" role="tab" aria-selected="${ui.listTab === tab.id}" aria-pressed="${ui.listTab === tab.id}" data-act="list-tab" data-tab="${tab.id}">${tab.label}</button>`).join("")}
+      </div>
+      <div class="list-tools">
+        <input class="search" data-search aria-label="搜索场景" placeholder="搜场景、人物、地点" value="${esc(ui.query)}" />
+        <div class="category-filter">
+          <button type="button" class="category-filter-trigger" data-act="category-filter-toggle" aria-label="选择场景分类${selectedCategory ? `，当前：${escAttr(selectedCategory)}` : ""}" title="选择场景分类" aria-expanded="${ui.categoryFilterOpen}" aria-haspopup="true">▾</button>
+          ${ui.categoryFilterOpen ? `<div class="category-filter-menu" aria-label="场景分类">
+            <button type="button" data-act="category-filter-pick" data-category="" aria-pressed="${!selectedCategory}">全部分类</button>
+            ${categories.map((cat) => `<button type="button" data-act="category-filter-pick" data-category="${escAttr(cat)}" aria-pressed="${selectedCategory === cat}">${esc(cat)}</button>`).join("")}
+          </div>` : ""}
+        </div>
       </div>
       ${body}
     </div>
@@ -924,14 +970,8 @@ function formatReportTime(ms) {
 function reportDialogueHtml(dialogue) {
   if (!dialogue?.length) return `<p class="quiet">暂无对话记录。</p>`;
   return `<div class="report-dialogue">${dialogue
+    .filter((line) => line.role !== "correction")
     .map((line) => {
-      if (line.role === "correction") {
-        const notes = (line.notes || []).map((n) => `<p class="report-fix-note">${esc(n)}</p>`).join("");
-        const from = line.original
-          ? `<p class="report-fix-from">你说的：${esc(line.original)}</p>`
-          : "";
-        return `<article class="report-line report-line-fix"><b>纠错</b>${from}<p class="report-fix-to">建议：${esc(line.text)}</p>${notes}</article>`;
-      }
       const cls =
         line.role === "learner" ? "report-line report-line-you" : "report-line report-line-npc";
       const zh = line.zh ? `<span class="zh">${esc(line.zh)}</span>` : "";
@@ -941,23 +981,57 @@ function reportDialogueHtml(dialogue) {
 }
 
 function reportDetailBody(data) {
-  return `<div class="report-detail">
+  // 用户词汇可从原始发言复算；纠错只使用保存的结构化事件。
+  const learnerLines = (data.dialogue || []).filter((line) => line.role === "learner");
+  const learnerWords = learnerLines.flatMap((line) => String(line.text || "").match(/[A-Za-z][A-Za-z'-]*/g) || []);
+  const userTurnCount = learnerLines.length;
+  const uniqueWordCount = new Set(learnerWords.map((word) => word.toLowerCase())).size;
+  const statsReady = data.statsVersion === 3 && data.correctionStatsAvailable;
+  const errorBreakdownReady = statsReady && data.errorBreakdownAvailable;
+  const correctionCountDisplay = statsReady ? data.correctionCount : "—";
+  const errorWordCountDisplay = errorBreakdownReady ? data.errorWordCount : "—";
+  const grammarErrorCountDisplay = errorBreakdownReady ? data.grammarErrorCount : "—";
+  const statsHint = data.statsVersion !== 3
+    ? "当前服务仍在使用旧版报告接口。请重启 npm start 后完成一局新练习。"
+    : "这份旧报告没有保存逐轮纠错结果，无法准确回算。新练习会自动记录。";
+  const durationMinutes = Math.max(0, Math.round((Number(data.finishedAt) - Number(data.startedAt)) / 60000));
+  const durationText = Number.isFinite(durationMinutes) ? `${Math.floor(durationMinutes / 60) ? `${Math.floor(durationMinutes / 60)}小时` : ""}${durationMinutes % 60 || !durationMinutes ? `${durationMinutes % 60}分钟` : ""}` : "—";
+  const accuracyRate = statsReady && userTurnCount > 0
+    ? Math.min(100, Math.max(0, (userTurnCount - data.correctionCount) / userTurnCount * 100)) : null;
+  const grade = accuracyRate === null ? "—"
+    : accuracyRate >= 90 ? "A" : accuracyRate >= 80 ? "B" : accuracyRate >= 70 ? "C" : accuracyRate >= 60 ? "D" : "E";
+  return `<div class="report-detail" aria-label="练习分析报告">
+    <section class="report-page report-page-stats" aria-label="统计信息">
+    <p class="report-page-kicker"><span>练习分析报告</span><span class="report-page-time">${esc(formatReportTime(data.finishedAt))}</span></p>
     <h2>${esc(data.titleZh)}</h2>
-    <dl class="result-meta report-stats">
-      <div><dt>练习时间</dt><dd>${esc(formatReportTime(data.finishedAt))}</dd></div>
-      <div><dt>场景人物</dt><dd>${esc(data.name)} · ${esc(data.placeZh)}</dd></div>
-      <div><dt>单词掌握量</dt><dd>${esc(data.wordsMastered)} <span class="quiet">（本局你说过的不同英文词）</span></dd></div>
-      <div><dt>错别字数</dt><dd>${esc(data.typoCharCount)} <span class="quiet">（纠错建议相对原文的编辑距离）</span></dd></div>
-      <div><dt>完成拍数</dt><dd>${esc(data.beatsCompleted)} / ${esc(data.beatCount)}</dd></div>
+    <dl class="result-meta report-scene-meta" aria-label="对话设定">
+      <div><dt>出场人物</dt><dd>${esc(data.name || "—")}${data.roleZh ? `（${esc(data.roleZh)}）` : ""}</dd></div>
+      <div><dt>场景</dt><dd>${esc(data.placeZh || "—")}</dd></div>
+      <div><dt>对话梗概</dt><dd>${esc(data.goalZh || "—")}</dd></div>
     </dl>
+    ${statsReady ? "" : `<p class="quiet">${esc(statsHint)}</p>`}
+    <dl class="report-stats" aria-label="练习指标">
+      <div><dt>练习用时</dt><dd>${esc(durationText)}</dd></div>
+      <div><dt>你的发言</dt><dd>${esc(userTurnCount)} 轮</dd></div>
+      <div><dt>词汇量</dt><dd>${esc(uniqueWordCount)}</dd></div>
+      <div><dt>纠错次数</dt><dd>${esc(correctionCountDisplay)}${statsReady ? " 次" : ""}</dd></div>
+      <div><dt>单词错误项数</dt><dd>${esc(errorWordCountDisplay)}</dd></div>
+      <div><dt>语法错误项数</dt><dd>${esc(grammarErrorCountDisplay)}</dd></div>
+      <div><dt>发音建议</dt><dd>—</dd></div>
+    </dl>
+    <div class="report-grade report-grade--${grade.toLowerCase()}" aria-label="未纠错轮次占比评级 ${esc(grade)}">
+      <span>当前评级</span><strong>${esc(grade)}</strong>
+      ${accuracyRate === null ? "" : `<small>${esc(Math.round(accuracyRate))}%</small>`}
+    </div>
+    </section>
+    <section class="report-page report-page-dialogue" aria-label="对话详情">
     <h3 class="report-section-title">对话详情</h3>
     ${reportDialogueHtml(data.dialogue)}
+    </section>
   </div>`;
 }
 
 function reportsHtml() {
-  const backAct = ui.reportId ? "report-back" : "home";
-  const backLabel = ui.reportId ? "返回列表" : "返回";
   let body = "";
   if (!ui.server) {
     body = `<p class="empty">请用 npm start 打开站点后查看分析报告。</p>`;
@@ -976,26 +1050,129 @@ function reportsHtml() {
   } else if (!ui.practiceReports?.length) {
     body = `<p class="empty">还没有报告。在官方场景对话页打开「开启本局练习分析」，练完一整幕后会自动保存。</p>`;
   } else {
-    body = `<ul class="report-list">${ui.practiceReports
+    const query = ui.reportQuery.trim().toLowerCase();
+    const reports = ui.practiceReports
+      .filter((item) => String(item.titleZh || "").toLowerCase().includes(query))
+      .sort((a, b) => ui.reportSort === "asc"
+        ? Number(a.finishedAt || 0) - Number(b.finishedAt || 0)
+        : Number(b.finishedAt || 0) - Number(a.finishedAt || 0));
+    body = `<div class="report-list-tools">
+      <span class="report-count">报告总数： ${reports.length}份</span>
+      <label class="report-search">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10.8" cy="10.8" r="6.8"/><path d="m16 16 5 5"/></svg>
+        <input data-report-search aria-label="搜索分析报告" placeholder="搜索题目" value="${escAttr(ui.reportQuery)}" />
+      </label>
+      <button type="button" class="report-sort" data-act="report-sort" aria-label="按时间排序，当前${ui.reportSort === "asc" ? "最早在前" : "最新在前"}，点击切换" title="${ui.reportSort === "asc" ? "最早在前" : "最新在前"}">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="${ui.reportSort === "asc" ? "M12 19V5m0 0-6 6m6-6 6 6" : "M12 5v14m0 0-6-6m6 6 6-6"}"/></svg>
+      </button>
+    </div>${reports.length ? `<ul class="report-list">${reports
       .map(
         (item) => `<li>
-      <button type="button" class="report-card" data-act="report-open" data-id="${esc(item.id)}">
-        <b>${esc(item.titleZh)}</b>
-        <span class="quiet">${esc(formatReportTime(item.finishedAt))}</span>
-        <span class="report-card-meta">单词 ${item.wordsMastered} · 错别字 ${item.typoCharCount}</span>
+      <button type="button" class="report-card" data-act="report-open" data-id="${esc(item.id)}" title="点击查看，右键可删除报告">
+        <img class="report-card-icon" src="/assets/report-chart.svg" alt="" aria-hidden="true" />
+        <span class="report-card-content">
+          <b>${esc(item.titleZh)}</b>
+          <span class="report-card-meta">使用词汇 ${esc(item.uniqueWordCount ?? item.wordsMastered ?? "—")} · 纠错 ${item.statsVersion === 3 && item.correctionStatsAvailable ? `${esc(item.correctionCount)} 次` : "-"}</span>
+        </span>
+        <span class="report-card-time">${esc(formatReportTime(item.finishedAt))}</span>
       </button>
     </li>`
       )
-      .join("")}</ul>`;
+      .join("")}</ul>` : '<p class="empty">没有找到匹配的报告。</p>'}`;
   }
   return `<div class="home">
-    <header class="topbar">
-      <div class="brand"><b>分析报告</b><span>开启分析并完成整幕练习后生成</span></div>
-      <nav class="nav"><button class="ghost" data-act="${backAct}">${backLabel}</button></nav>
-    </header>
-    <div class="book-wrap report-wrap">${body}</div>
+    ${pageHeader("分析报告", "开启分析并完成整幕练习后生成", "reports")}
+    <div class="book-wrap report-wrap ${ui.reportId && ui.reportDetail ? "report-wrap-detail" : ""}">
+      ${ui.reportId ? '<button type="button" class="ghost report-back" data-act="report-back">← 返回报告列表</button>' : ""}
+      ${body}
+    </div>
   </div>`;
 }
+
+function closeReportMenu({ restoreFocus = false } = {}) {
+  const card = ui.reportMenu?.card;
+  document.getElementById("report-context-menu")?.remove();
+  ui.reportMenu = null;
+  if (restoreFocus && card?.isConnected) card.focus({ preventScroll: true });
+}
+
+function openReportMenu(card, x, y) {
+  closeReportMenu();
+  if (ui.view !== "reports" || ui.reportId || ui.reportDeleting) return;
+  const report = ui.practiceReports?.find((item) => item.id === card.dataset.id);
+  if (!report) return;
+  ui.reportMenu = { id: report.id, card };
+  const menu = document.createElement("div");
+  menu.id = "report-context-menu";
+  menu.className = "report-context-menu";
+  menu.setAttribute("role", "menu");
+  menu.setAttribute("aria-label", "报告操作");
+  const button = document.createElement("button");
+  button.type = "button";
+  button.setAttribute("role", "menuitem");
+  button.textContent = "删除报告";
+  button.addEventListener("click", () => { void removePracticeReport(report.id); });
+  menu.appendChild(button);
+  document.body.appendChild(menu);
+  const rect = menu.getBoundingClientRect();
+  menu.style.left = `${Math.max(8, Math.min(x, window.innerWidth - rect.width - 8))}px`;
+  menu.style.top = `${Math.max(8, Math.min(y, window.innerHeight - rect.height - 8))}px`;
+  button.focus({ preventScroll: true });
+}
+
+async function removePracticeReport(id) {
+  if (ui.reportDeleting) return;
+  const report = ui.practiceReports?.find((item) => item.id === id);
+  closeReportMenu({ restoreFocus: true });
+  if (!report || !window.confirm(`确定删除「${report.titleZh || "这份报告"}」吗？删除后无法恢复。`)) return;
+  ui.reportDeleting = true;
+  try {
+    await deletePracticeAttempt(id);
+    ui.practiceReports = (ui.practiceReports || []).filter((item) => item.id !== id);
+    if (ui.reportId === id) closePracticeReportDetail();
+    if (talk.analysisAttemptId === id) talk.analysisAttemptId = null;
+    render();
+    showToast("报告已删除");
+  } catch (err) {
+    if (err?.status === 404) {
+      ui.practiceReports = (ui.practiceReports || []).filter((item) => item.id !== id);
+      render();
+      showToast("这份报告已不存在，列表已更新");
+    } else {
+      showToast(err?.message || "删除失败，请稍后重试");
+    }
+  } finally {
+    ui.reportDeleting = false;
+  }
+}
+
+app.addEventListener("contextmenu", (event) => {
+  const card = event.target.closest(".report-card");
+  if (!card || ui.view !== "reports" || ui.reportId) return;
+  event.preventDefault();
+  const rect = card.getBoundingClientRect();
+  openReportMenu(card, event.clientX || rect.left + 16, event.clientY || rect.top + 16);
+});
+app.addEventListener("keydown", (event) => {
+  const card = event.target.closest(".report-card");
+  if (card && (event.key === "ContextMenu" || (event.shiftKey && event.key === "F10"))) {
+    event.preventDefault();
+    const rect = card.getBoundingClientRect();
+    openReportMenu(card, rect.left + 16, rect.top + 16);
+  }
+});
+document.addEventListener("pointerdown", (event) => {
+  if (ui.reportMenu && !event.target.closest("#report-context-menu")) closeReportMenu();
+});
+document.addEventListener("keydown", (event) => {
+  if (event.key === "Escape" && ui.reportMenu) {
+    event.preventDefault();
+    closeReportMenu({ restoreFocus: true });
+  } else if (event.key === "Tab" && ui.reportMenu) closeReportMenu({ restoreFocus: true });
+});
+window.addEventListener("scroll", () => { if (ui.reportMenu) closeReportMenu(); }, true);
+window.addEventListener("resize", () => closeReportMenu());
+window.addEventListener("blur", () => closeReportMenu());
 
 async function loadPracticeReportsList() {
   ui.practiceReportsLoad = "loading";
@@ -1036,7 +1213,11 @@ function closePracticeReportDetail() {
 }
 
 function bookHtml() {
+  if (ui.bookStudy) return bookStudyHtml();
   const words = store.words.filter((item) => (item.kind || "word") === "word");
+  const roots = rootWords(words);
+  const continuing = ui.bookReview && ui.bookReview.index < ui.bookReview.queue.length;
+  const rootContinuing = ui.bookRootStudy && ui.bookRootStudy.index < ui.bookRootStudy.ids.length;
   const rows = words
     .map((item) => {
       const { ipa, zh } = bookEntryMeta(item);
@@ -1058,14 +1239,210 @@ function bookHtml() {
     })
     .join("");
   return `<div class="home">
-    <header class="topbar">
-      <div class="brand"><b>生词本</b><span>共 ${words.length} 个词 · 英文、音标、中文释义</span></div>
-      <nav class="nav"><button class="ghost" data-act="home">返回</button></nav>
-    </header>
+    ${pageHeader("生词本", `共 ${words.length} 个词 · 英文、音标、中文释义`, "book")}
     <div class="book-wrap">
-      ${rows || `<p class="empty">这里还是空的。摇一支签，说错或点一个词，它就会留下。</p>`}
+      <div class="book-review-cards" aria-label="复习方法">
+        <section class="book-review-card">
+          <div class="book-method-kicker">每天 5 分钟 · 主动回忆</div>
+          <h2>间隔重复复习法</h2>
+          <p>按逐渐拉长的间隔回顾生词，巩固记忆。</p>
+          <button type="button" class="solid" data-act="book-review-start" ${!words.length ? "disabled" : ""}>${continuing ? "继续本轮复习" : "开始复习"}</button>
+          <p class="book-method-note">${words.length ? "随时可以复习，每轮最多 10 个词，双向题目随机出现。" : "先收录生词，就可以开始复习。"}</p>
+        </section>
+        <section class="book-review-card">
+          <div class="book-method-kicker">拆词理解 · 同族联想</div>
+          <h2>词根词缀复习法</h2>
+          <p>拆解词根与词缀，串联相关词汇。</p>
+          <button type="button" class="ghost" data-act="book-roots-start" ${!roots.length && !rootContinuing ? "disabled" : ""}>${rootContinuing ? "继续词根学习" : "开始学习"}</button>
+          <p class="book-method-note">${roots.length ? "使用校验词库，不对未知单词强行拆解。" : "当前没有匹配的构词资料，其他词仍可间隔复习。"}</p>
+        </section>
+      </div>
+      ${rows || `<p class="empty">这里还是空的。在对话中点击单词，登录后即可收进生词本。</p>`}
     </div>
   </div>`;
+}
+
+function startBookReview(ids = null) {
+  if (ids || !ui.bookReview || ui.bookReview.index >= ui.bookReview.queue.length) {
+    const words = ids
+      ? store.words.filter((word) => ids.includes(word.id) && (word.kind || "word") === "word").slice(0, 10)
+      : selectReviewWords(store.words);
+    if (!words.length) return showToast("生词本暂无可复习的词，请先收录生词");
+    ui.bookReview = createReviewSession(words);
+    ui.bookReview.baseReviews = Object.fromEntries(words.map((word) => [word.id, reviewState(word)]));
+  }
+  stopSpeaking();
+  ui.bookReview.spokenIndex = -1;
+  ui.bookStudy = "review";
+  render();
+}
+
+function startBookRoots() {
+  if (!ui.bookRootStudy || ui.bookRootStudy.index >= ui.bookRootStudy.ids.length) {
+    const words = rootWords(store.words).sort((a, b) => rootEntry(a.text).family.localeCompare(rootEntry(b.text).family));
+    if (!words.length) return showToast("当前生词暂无匹配的构词资料");
+    ui.bookRootStudy = { ids: words.slice(0, 10).map((word) => word.id), index: 0, revealed: false };
+  }
+  stopSpeaking();
+  ui.bookStudy = "roots";
+  render();
+}
+
+function rateBookWord(rating) {
+  const session = ui.bookReview;
+  if (ui.bookStudy !== "review" || !session?.revealed) return;
+  const current = session.queue[session.index];
+  const word = store.words.find((item) => item.id === current?.id);
+  if (!word || !["forgot", "vague", "remembered"].includes(rating)) return;
+  if (current.direction === "zh-en" && session.spellingCorrect !== true) rating = "forgot";
+  if (!current.retry) {
+    const combined = combinedReviewRating(session, rating);
+    const review = scheduleReview({ ...word, review: session.baseReviews[word.id] }, combined);
+    // Save before advancing: a failed write must not discard the answer.
+    const nextWords = store.words.map((item) => item.id === word.id
+      ? { ...item, review, familiar: review.stage >= 5 } : item);
+    try {
+      saveState({ ...store, words: nextWords });
+    } catch (err) {
+      console.warn("复习进度保存失败", err);
+      showToast("无法保存进度，请检查浏览器存储空间后重试");
+      return;
+    }
+    store.words = nextWords;
+  }
+  advanceReview(session, rating);
+  stopSpeaking();
+  render();
+}
+
+function playBookWord(text) {
+  if (!window.speechSynthesis || typeof SpeechSynthesisUtterance === "undefined") {
+    showToast("浏览器不支持自动朗读，可以继续答题");
+    return;
+  }
+  stopSpeaking();
+  const utterance = new SpeechSynthesisUtterance(text);
+  heldUtterance = utterance;
+  const voice = window.speechSynthesis.getVoices().find((item) => /^en[-_]/i.test(item.lang));
+  if (voice) utterance.voice = voice;
+  utterance.lang = voice?.lang || "en-US";
+  utterance.rate = speakRate();
+  utterance.onerror = (event) => {
+    if (!["canceled", "interrupted"].includes(event.error)) showToast("朗读未成功，可点击听发音重试");
+  };
+  window.speechSynthesis.speak(utterance);
+}
+
+function autoSpeakBookWord() {
+  if (ui.view !== "book" || ui.bookStudy !== "review") return;
+  const session = ui.bookReview;
+  const current = session?.queue[session.index];
+  const word = store.words.find((item) => item.id === current?.id);
+  if (!word || session.spokenIndex === session.index) return;
+  session.spokenIndex = session.index;
+  playBookWord(word.text);
+}
+
+function revealBookReview({ checkSpelling = false } = {}) {
+  const session = ui.bookReview;
+  const current = session?.queue[session.index];
+  const word = store.words.find((item) => item.id === current?.id);
+  if (ui.bookStudy !== "review" || !word || session.revealed) return;
+  if (current.direction === "zh-en") {
+    session.spellingCorrect = checkSpelling && checkReviewSpelling(session.draft, word.text);
+  }
+  session.revealed = true;
+  render();
+}
+
+function bookReviewCardHtml(word, session, current) {
+  const meta = bookEntryMeta(word);
+  const zh = meta.zh || word.zh || rootEntry(word.text)?.zh || "暂无释义";
+  const spelling = current.direction === "zh-en";
+  const stage = session.baseReviews[word.id]?.stage || 0;
+  const days = [1, 3, 7, 14, 30][Math.min(4, stage)];
+  return `<section class="book-study-card">
+    <div class="book-study-top"><span class="pill">${spelling ? "看中文 · 输入英文" : "看英文 · 猜中文"}${current.retry ? " · 补练" : ""}</span><span class="quiet">第 ${session.index + 1} / ${session.queue.length} 题</span></div>
+    <progress class="book-study-progress" max="${session.queue.length}" value="${session.index}" aria-label="本轮答题进度"></progress>
+    ${spelling ? `<form id="book-check-form" data-act="book-check" class="book-study-word"><input id="book-answer" class="book-study-english-input" data-book-answer aria-label="请输入对应的英文单词" value="${escAttr(session.draft)}" autocomplete="off" autocapitalize="none" spellcheck="false" ${session.revealed ? "readonly" : ""} /><button type="button" class="ghost icon-btn" data-act="speak-word" data-word="${esc(word.text)}" aria-label="听发音">${earIconSVG()}</button></form>`
+      : `<div class="book-study-word"><h2 tabindex="-1" data-study-focus>${esc(word.text)}</h2><button type="button" class="ghost icon-btn" data-act="speak-word" data-word="${esc(word.text)}" aria-label="听发音">${earIconSVG()}</button></div>`}
+    ${spelling || session.revealed ? `<div class="book-study-answer" aria-live="polite">
+      ${session.revealed ? `<span class="word-book-ipa" data-book-ipa data-word="${esc(word.text)}">${esc(meta.ipa)}</span>` : ""}<p>${esc(zh)}</p>
+      ${session.revealed && spelling ? `<p>正确答案：<b>${esc(word.text)}</b></p>${session.spellingCorrect ? '<small class="book-answer-correct">拼写正确</small>' : ""}` : ""}
+      </div>` : ""}
+    ${session.revealed ? `${rootEntry(word.text) ? `<details class="book-root-peek"><summary>看看怎么构成</summary>${bookRootDetailHtml(word)}</details>` : ""}
+      <div class="book-study-actions"><button type="button" class="ghost book-rating-forgot" data-act="book-rate" data-rating="forgot">忘记了<small>${current.retry ? "结束补练" : "明天复习 · 本轮补练"}</small></button><button type="button" class="ghost" data-act="book-rate" data-rating="vague">有点模糊<small>${current.retry ? "结束补练" : "明天复习"}</small></button><button type="button" class="solid" data-act="book-rate" data-rating="remembered">记住了<small>${current.retry ? "结束补练" : `${days} 天后复习`}</small></button></div>`
+      : `<p class="book-study-prompt">${spelling ? "先根据中文输入英文，准备好再查看答案。" : "先在心里回忆这个词的意思，准备好再查看答案。"}</p><div class="book-study-actions">${spelling ? '<button type="submit" form="book-check-form" class="solid">查看答案</button>' : '<button type="button" class="solid" data-act="book-reveal">查看答案</button>'}</div>`}
+  </section>`;
+}
+
+function bookRootDetailHtml(word) {
+  const entry = rootEntry(word.text);
+  if (!entry) return "";
+  return `<section class="book-root-detail" aria-label="构词拆解">
+    <h3>拆开理解</h3>
+    <div class="book-root-parts">${entry.parts.map(([part, meaning]) => `<div><b>${esc(part)}</b><span>${esc(meaning)}</span></div>`).join('<span class="book-root-plus" aria-hidden="true">+</span>')}</div>
+    <p>${esc(entry.explanation)}</p>
+    <h3>同族联想</h3>
+    <ul class="book-relatives">${relatedRootWords(word.text, store.words).map((item) => `<li>
+      <span><b>${esc(item.word)}</b><small>${esc(item.zh)}</small></span>
+      ${item.inBook ? '<span class="book-included">已在生词本</span>' : `<button type="button" class="tiny" data-act="book-root-add" data-word="${esc(item.word)}">加入生词本</button>`}
+    </li>`).join("")}</ul>
+  </section>`;
+}
+
+function bookStudySummaryHtml(mode, session) {
+  const words = session.ids.map((id) => store.words.find((word) => word.id === id)).filter(Boolean);
+  const results = Object.values(session.results || {});
+  const remembered = results.filter((rating) => rating === "remembered").length;
+  const weak = words.filter((word) => session.results?.[word.id] && session.results[word.id] !== "remembered");
+  return `<section class="book-study-card book-study-summary">
+    <div class="book-method-kicker">${mode === "review" ? "本轮复习完成" : "本轮构词学习完成"}</div>
+    <h2 tabindex="-1" data-study-focus>${mode === "review" ? "又巩固了一点" : "把单词串起来了"}</h2>
+    <div class="book-summary-stats"><div><b>${mode === "review" ? results.length : words.length}</b><span>${mode === "review" ? "复习词数" : "学习词数"}</span></div>
+      ${mode === "review" ? `<div><b>${remembered}</b><span>记住了</span></div><div><b>${weak.length}</b><span>仍需巩固</span></div>` : ""}</div>
+    ${weak.length ? `<h3>下次重点巩固</h3><div class="chips">${weak.map((word) => `<span class="chip">${esc(word.text)}</span>`).join("")}</div>` : ""}
+    <div class="book-study-actions">
+      ${mode === "roots" && words.length ? '<button type="button" class="solid" data-act="book-root-review">复习这组生词</button>' : ""}
+      <button type="button" class="ghost" data-act="book-study-exit">返回生词本</button>
+    </div>
+  </section>`;
+}
+
+function bookStudyHtml() {
+  const mode = ui.bookStudy;
+  const session = mode === "review" ? ui.bookReview : ui.bookRootStudy;
+  if (!session) { ui.bookStudy = null; return bookHtml(); }
+  const queue = mode === "review" ? session.queue : session.ids.map((id) => ({ id }));
+  // A word removed while a round is paused must not leave an unanswerable card.
+  while (session.index < queue.length && !store.words.some((word) => word.id === queue[session.index].id)) {
+    session.index += 1;
+    session.revealed = false;
+    if (mode === "review") {
+      session.draft = "";
+      session.spellingCorrect = null;
+    }
+  }
+  const current = queue[session.index];
+  const word = store.words.find((item) => item.id === current?.id);
+  let body;
+  if (!word) body = bookStudySummaryHtml(mode, session);
+  else if (mode === "review") body = bookReviewCardHtml(word, session, current);
+  else {
+    const meta = bookEntryMeta(word);
+    const zh = meta.zh || rootEntry(word.text)?.zh || "暂无释义";
+    body = `<section class="book-study-card">
+      <div class="book-study-top"><span class="pill">先猜含义，再看拆解</span><span class="quiet">${session.index + 1} / ${queue.length}</span></div>
+      <progress class="book-study-progress" max="${queue.length}" value="${session.index}" aria-label="本轮学习进度"></progress>
+      <div class="book-study-word"><h2 tabindex="-1" data-study-focus>${esc(word.text)}</h2><button type="button" class="ghost icon-btn" data-act="speak-word" data-word="${esc(word.text)}" aria-label="听发音">${earIconSVG()}</button></div>
+      ${session.revealed ? `<div class="book-study-answer" aria-live="polite"><span class="word-book-ipa" data-book-ipa data-word="${esc(word.text)}">${esc(meta.ipa)}</span><p>${esc(zh)}</p></div>
+        ${bookRootDetailHtml(word)}
+        <div class="book-study-actions"><button type="button" class="solid" data-act="book-root-next">下一个词</button></div>`
+        : '<p class="book-study-prompt">试着回忆词义，想想它由哪些部分构成。</p><div class="book-study-actions"><button type="button" class="solid" data-act="book-reveal">查看含义与拆解</button></div>'}
+    </section>`;
+  }
+  return `<div class="home">${pageHeader(mode === "review" ? "间隔重复复习" : "词根词缀学习", "理解词义，主动回忆，一点点巩固", "book")}
+    <div class="book-wrap book-study-wrap"><button type="button" class="ghost book-study-back" data-act="book-study-exit">← 返回生词本</button>${body}</div></div>`;
 }
 
 function lastAiLine() {
@@ -1124,7 +1501,7 @@ function talkDetailHtml(scene, parts) {
         <h3>对话详情</h3>
         <button type="button" class="ghost tiny" data-act="talk-detail-close" aria-label="关闭">关闭</button>
       </div>
-      <div class="talk-drawer-kicker"><span class="pill">${esc(scene.cat)}签</span><span class="result-level">难度：${esc(scene.level)}</span></div>
+      <div class="talk-drawer-kicker"><span class="pill">${esc(scene.cat)}签</span><span class="result-level">难度：${esc(sceneDifficultyLabel(scene))}</span></div>
       <h4 class="talk-drawer-title">${esc(scene.titleZh)}</h4>
       <dl class="result-meta talk-drawer-meta">
         <div><dt>出场人物</dt><dd>${esc(scene.name)}（${esc(scene.roleZh)}）</dd></div>
@@ -1145,7 +1522,7 @@ function talkDetailHtml(scene, parts) {
 function talkHtml() {
   const scene = talk.scene;
   if (!scene) return "";
-  const thread = talk.msgs.filter((msg) => msg.who !== "ok").map(msgHtml).join("");
+  const thread = talk.msgs.filter((msg) => msg.who !== "ok" && msg.who !== "fix").map(msgHtml).join("");
   const drawerOpen = ui.talkDetail;
   const replayLine = lastAiLine()?.text || "";
   const detail = talkDetailHtml(scene, { thread });
@@ -1225,39 +1602,30 @@ function pips() {
 }
 
 async function ensureThreadZhTranslations() {
-  const targets = [];
-  const texts = [];
-  for (const m of talk.msgs) {
-    if (m.who !== "me" && m.who !== "ai") continue;
-    const text = String(m.text || "").trim();
-    if (!text || String(m.zh || "").trim() || textLooksChinese(text)) continue;
-    targets.push(m);
-    texts.push(text);
-  }
-  if (!texts.length) return;
-  try {
-    const translated = await translateTexts(texts);
-    targets.forEach((m, i) => {
-      if (translated[i]) m.zh = translated[i];
-    });
-    if (ui.view === "talk") render();
-  } catch (err) {
-    console.warn("对话中文翻译失败", err);
+  for (const msg of talk.msgs) {
+    if (Date.now() < translationRetryAt) break;
+    if (msg.who === "me" || msg.who === "ai") await attachMsgZhIfNeeded(msg);
   }
 }
 
+const translatingMessages = new WeakSet();
+let translationRetryAt = 0;
 async function attachMsgZhIfNeeded(msg) {
-  if (!store.prefs.zh || !msg) return;
+  if (!store.prefs.zh || !msg || Date.now() < translationRetryAt) return;
   const text = String(msg.text || "").trim();
-  if (!text || String(msg.zh || "").trim() || textLooksChinese(text)) return;
+  if (!text || String(msg.zh || "").trim() || textLooksChinese(text) || translatingMessages.has(msg)) return;
+  translatingMessages.add(msg);
   try {
     const [zh] = await translateTexts([text]);
-    if (zh) {
+    if (zh && String(msg.text || "").trim() === text) {
       msg.zh = zh;
       if (ui.view === "talk") render();
     }
   } catch (err) {
-    console.warn("用户句翻译失败", err);
+    translationRetryAt = Date.now() + 60_000;
+    console.warn("对话翻译失败", err);
+  } finally {
+    translatingMessages.delete(msg);
   }
 }
 
@@ -1272,10 +1640,11 @@ function msgHtml(msg) {
   }
   if (msg.who === "fix") {
     const lines = (msg.notes || []).map((note) => `<p>${esc(note.zh)}</p>`).join("");
+    const counts = msg.errorCounts ? `<p>语法错误 ${esc(msg.errorCounts.grammarErrorCount)} 项 · 单词错误 ${esc(msg.errorCounts.wordErrorCount)} 项</p>` : "";
     const from = msg.original
       ? `<p class="fix-from">你说的：<span>${esc(msg.original)}</span></p>`
       : "";
-    return `<article class="log-item log-fix"><header class="log-who">纠错</header><div class="fix">${from}<p class="fix-label">建议说法</p><strong>${esc(msg.corrected)}</strong>${lines}</div></article>`;
+    return `<article class="log-item log-fix"><header class="log-who">纠错</header><div class="fix">${from}<p class="fix-label">建议说法</p><strong>${esc(msg.corrected)}</strong>${counts}${lines}</div></article>`;
   }
   const zh = store.prefs.zh && msg.zh ? `<span class="zh">${esc(msg.zh)}</span>` : "";
   return `<article class="log-item log-ai"><header class="log-who">${esc(npc)}</header><div class="bubble">${wordHtml(msg.text, talk.scene)}${zh}</div></article>`;
@@ -1369,6 +1738,7 @@ function captureReturnState() {
   return {
     view: ui.view,
     listTab: ui.listTab,
+    sceneCategory: ui.sceneCategory,
     sceneDetailId: ui.sceneDetailId,
     personalForm: ui.personalForm,
     query: ui.query,
@@ -1387,6 +1757,8 @@ function goBack() {
     return;
   }
   ui.listTab = back.listTab === "personal" ? "beginner" : back.listTab ?? "beginner";
+  ui.sceneCategory = back.sceneCategory ?? "";
+  ui.categoryFilterOpen = false;
   ui.sceneDetailId = back.sceneDetailId ?? null;
   ui.personalForm = back.personalForm ?? false;
   ui.query = back.query ?? "";
@@ -1396,6 +1768,7 @@ function goBack() {
 }
 
 function show(view) {
+  closeReportMenu();
   ui.view = view;
   if (view !== "talk") {
     stopSpeaking();
@@ -1676,6 +2049,7 @@ function applyScriptTurn(result) {
       who: "fix",
       corrected: result.fix.corrected || "",
       notes: result.fix.notes || [],
+      errorCounts: result.fix.errorCounts || null,
       original: result.fix.original || "",
     });
     if (result.fix.words?.length) remember(result.fix.words);
@@ -1713,7 +2087,7 @@ function applyScriptTurn(result) {
       talk.recog = null;
     }
     markDone(store, talk.scene.id);
-    if (talk.analysisEnabled && result.attemptId) {
+    if (result.attemptId) {
       const attemptId = result.attemptId;
       talk.analysisAttemptId = attemptId;
       talk.analysisRecordPhase = "analyzing";
@@ -1789,6 +2163,7 @@ function onAnswer(text) {
       try {
         const result = await handleUserTurn(talk, text, { wantZh: store.prefs.zh });
         applyScriptTurn(result);
+        if (store.prefs.zh) void ensureThreadZhTranslations();
       } catch (err) {
         console.error(err);
         talk.msgs.push({
@@ -1899,7 +2274,7 @@ function splitForSpeech(text) {
   const src = String(text || "").trim();
   if (!src) return [];
   const sentences = src
-    .split(/(?<=[.!?。！？；;\n])/)
+    .split(/(?<=[.!?。！？；;:：,，\n])/)
     .map((part) => part.trim())
     .filter(Boolean);
   const chunks = [];
@@ -1929,6 +2304,8 @@ function splitForSpeech(text) {
 function speechPauseMs(text, { betweenLines = false } = {}) {
   const en = !textLooksChinese(String(text || ""));
   if (betweenLines) return en ? 520 : 160;
+  if (/[:：]\s*$/.test(String(text || ""))) return 500;
+  if (/[,，]\s*$/.test(String(text || ""))) return en ? 180 : 120;
   return en ? 340 : 90;
 }
 
@@ -2116,7 +2493,50 @@ app.addEventListener("click", (event) => {
     ui.personalForm = false;
     show("list");
   }
-  else if (act === "book") show("book");
+  else if (act === "book") {
+    ui.bookStudy = null;
+    show("book");
+  }
+  else if (act === "book-review-start") startBookReview();
+  else if (act === "book-roots-start") startBookRoots();
+  else if (act === "book-study-exit") {
+    ui.bookStudy = null;
+    stopSpeaking();
+    render();
+  } else if (act === "book-reveal") {
+    if (ui.bookStudy === "review") revealBookReview();
+    else {
+      if (ui.bookRootStudy) ui.bookRootStudy.revealed = true;
+      render();
+    }
+  } else if (act === "book-rate") rateBookWord(node.dataset.rating);
+  else if (act === "book-root-next") {
+    if (ui.bookStudy === "roots" && ui.bookRootStudy?.revealed) {
+      ui.bookRootStudy.index += 1;
+      ui.bookRootStudy.revealed = false;
+      stopSpeaking();
+      render();
+    }
+  } else if (act === "book-root-review") {
+    if (ui.bookRootStudy) startBookReview(ui.bookRootStudy.ids);
+  } else if (act === "book-root-add") {
+    if (!requireLoginToAddWord()) return;
+    const related = relatedRootWords(
+      store.words.find((word) => word.id === (ui.bookStudy === "review" ? ui.bookReview?.queue[ui.bookReview.index]?.id : ui.bookRootStudy?.ids[ui.bookRootStudy.index]))?.text,
+      store.words
+    ).find((word) => word.word === node.dataset.word);
+    if (!related) return;
+    try {
+      const nextStore = { ...store, words: [...store.words] };
+      const added = addEntries(nextStore, [{ text: related.word, zh: related.zh, note: "词根词缀学习" }]);
+      store.words = nextStore.words;
+      showToast(added.length ? `已加入生词本：${related.word}` : "生词本里已有这个词");
+      render();
+    } catch (err) {
+      console.warn("同族词保存失败", err);
+      showToast("无法保存，请检查浏览器存储空间");
+    }
+  }
   else if (act === "reports") show("reports");
   else if (act === "report-back") {
     closePracticeReportDetail();
@@ -2124,6 +2544,9 @@ app.addEventListener("click", (event) => {
     else render();
   } else if (act === "report-open") {
     void openPracticeReport(node.dataset.id);
+  } else if (act === "report-sort") {
+    ui.reportSort = ui.reportSort === "desc" ? "asc" : "desc";
+    render();
   } else if (act === "report-view") {
     goToReportDetail(node.dataset.id);
   }
@@ -2146,9 +2569,18 @@ app.addEventListener("click", (event) => {
     const scene = resolveScene(node.dataset.id);
     if (scene) begin(scene);
   } else if (act === "list-tab") {
-    ui.listTab = node.dataset.tab === "beginner" ? "beginner" : "beginner";
+    ui.listTab = SCENE_TABS.some((tab) => tab.id === node.dataset.tab) ? node.dataset.tab : "beginner";
+    ui.sceneCategory = "";
+    ui.categoryFilterOpen = false;
     ui.personalForm = false;
     closeSceneDetail();
+    render();
+  } else if (act === "category-filter-toggle") {
+    ui.categoryFilterOpen = !ui.categoryFilterOpen;
+    render();
+  } else if (act === "category-filter-pick") {
+    ui.sceneCategory = node.dataset.category || "";
+    ui.categoryFilterOpen = false;
     render();
   } else if (act === "personal-create") {
     ui.listTab = "personal";
@@ -2174,11 +2606,14 @@ app.addEventListener("click", (event) => {
       return;
     }
     if (!showTalkAnalysisToggle() || !talk.practiceSessionId) return;
-    talk.analysisEnabled = node.checked;
+    const enabled = node.checked;
+    talk.analysisEnabled = enabled;
     render();
-    void patchPracticeSessionAnalysis(talk.practiceSessionId, node.checked).catch((err) => {
+    void patchPracticeSessionAnalysis(talk.practiceSessionId, enabled).then(() => {
+      if (enabled) showToast("从当前轮次开始记录");
+    }).catch((err) => {
       console.warn("[analysis toggle]", err);
-      talk.analysisEnabled = !node.checked;
+      talk.analysisEnabled = !enabled;
       showToast(err?.message || "无法更新分析开关");
       render();
     });
@@ -2197,7 +2632,10 @@ app.addEventListener("click", (event) => {
     if (lines.length) speakLines(lines);
   } else if (act === "save-word") saveWord(node.dataset.word);
   else if (act === "keep-vocab") keepVocab();
-  else if (act === "speak-word") speakLines([node.dataset.word || ""]);
+  else if (act === "speak-word") {
+    if (ui.view === "book") playBookWord(node.dataset.word || "");
+    else speakLines([node.dataset.word || ""]);
+  }
   else if (act === "remove-word") {
     removeWord(store, node.dataset.id);
     render();
@@ -2223,15 +2661,23 @@ app.addEventListener("click", (event) => {
   } else if (act === "profile-open") {
     if (ui.server) {
       ui.profileOpen = true;
+      ui.profileNameEditing = false;
+      ui.profileNameDraft = "";
       render();
     }
   } else if (act === "profile-close") {
     ui.profileOpen = false;
+    ui.profileNameEditing = false;
+    ui.profileNameDraft = "";
     render();
   } else if (act === "profile-pick-avatar") {
     app.querySelector("#profile-avatar-input")?.click();
-  } else if (act === "profile-save") {
-    void saveProfileName();
+  } else if (act === "profile-name-edit") {
+    if (!userLoggedIn() || ui.profileNameEditing || ui.profileNameSaving) return;
+    ui.profileNameEditing = true;
+    ui.profileNameDraft = ui.server.username || ui.server.displayName;
+    render();
+    app.querySelector("#profile-display-name")?.focus();
   } else if (act === "auth-mode") {
     ui.authMode = ui.authMode === "login" ? "register" : "login";
     render();
@@ -2243,6 +2689,13 @@ app.addEventListener("click", (event) => {
 });
 
 app.addEventListener("submit", (event) => {
+  const bookForm = event.target.closest("form[data-act=book-check]");
+  if (bookForm) {
+    event.preventDefault();
+    if (ui.bookReview) ui.bookReview.draft = bookForm.querySelector("[data-book-answer]").value;
+    revealBookReview({ checkSpelling: true });
+    return;
+  }
   const form = event.target.closest("form[data-act=send]");
   if (form) {
     event.preventDefault();
@@ -2301,16 +2754,22 @@ app.addEventListener("change", (event) => {
 });
 
 async function saveProfileName() {
-  const input = app.querySelector("#profile-display-name");
-  const name = input?.value ?? "";
+  if (!ui.profileOpen || !userLoggedIn() || !ui.profileNameEditing || ui.profileNameSaving) return;
+  const name = ui.profileNameDraft;
+  ui.profileNameSaving = true;
+  render();
   try {
     const data = await patchProfile({ displayName: name });
     applyServerProfile(data);
-    ui.profileOpen = false;
+    ui.profileNameEditing = false;
+    ui.profileNameDraft = "";
     showToast("账号名已保存");
-    render();
   } catch (err) {
     showToast(err?.message || "保存失败");
+  } finally {
+    ui.profileNameSaving = false;
+    render();
+    if (ui.profileOpen && ui.profileNameEditing) app.querySelector("#profile-display-name")?.focus();
   }
 }
 
@@ -2359,7 +2818,34 @@ async function uploadProfileAvatar(file) {
   }
 }
 
+app.addEventListener("keydown", (event) => {
+  if (event.target.id !== "profile-display-name" || event.key !== "Enter" || event.isComposing || event.keyCode === 229) return;
+  if (!userLoggedIn() || !ui.profileNameEditing) return;
+  event.preventDefault();
+  ui.profileNameDraft = event.target.value;
+  void saveProfileName();
+});
+
 app.addEventListener("input", (event) => {
+  if (event.target.matches("[data-book-answer]")) {
+    if (ui.bookStudy === "review" && ui.bookReview && !ui.bookReview.revealed) ui.bookReview.draft = event.target.value;
+    return;
+  }
+  if (event.target.id === "profile-display-name" && ui.profileNameEditing) {
+    ui.profileNameDraft = event.target.value;
+    return;
+  }
+  if (event.target.matches("[data-report-search]")) {
+    ui.reportQuery = event.target.value;
+    const caret = event.target.selectionStart;
+    render();
+    const next = app.querySelector("[data-report-search]");
+    if (next) {
+      next.focus();
+      next.setSelectionRange(caret, caret);
+    }
+    return;
+  }
   if (!event.target.matches("[data-search]")) return;
   ui.query = event.target.value;
   const caret = event.target.selectionStart;

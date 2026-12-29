@@ -6,6 +6,8 @@
     "better-sqlite3": "^11.10.0"
   },
   "scripts": {
+    "test:reports": "node --test scripts/test-report-delete.mjs",
+    "test:book": "node --test scripts/test-book.mjs",
     "start": "node server.js",
     "start:static": "python3 -m http.server 8731",
     "scenes:eat": "node scripts/compile-eat.mjs",

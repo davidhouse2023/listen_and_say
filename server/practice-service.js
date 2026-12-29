@@ -51,7 +51,7 @@ export function startPractice(user, sceneId, { analysisEnabled: analysisOverride
   }
   const analysisEnabled =
     typeof analysisOverride === "boolean" ? analysisOverride : analysisDefaultFor(full);
-  const openingMsg = { who: "ai", text: turn0.q, zh: turn0.zh };
+  const openingMsg = { who: "ai", text: turn0.q, zh: turn0.zh, analysisRecorded: analysisEnabled };
   const session = createPracticeSession(getDb(), {
     userId,
     sceneId,
@@ -72,19 +72,29 @@ export function startPractice(user, sceneId, { analysisEnabled: analysisOverride
   };
 }
 
-function appendMsgs(msgs, userText, result) {
-  const next = [...msgs, { who: "me", text: userText, zh: "" }];
+function appendMsgs(msgs, userText, result, analysisEnabled) {
+  const recordedAt = Date.now();
+  const next = [...msgs, {
+    who: "me", text: userText, zh: "", correctionChecked: true,
+    correctionDetected: Boolean(result.correctionDetected || result.fix),
+    suggested: result.fix?.corrected || "",
+    errorCounts: result.fix?.errorCounts || null,
+    analysisRecorded: analysisEnabled,
+    recordedAt,
+  }];
   if (result.fix && (result.fix.corrected || result.fix.notes?.length)) {
     next.push({
       who: "fix",
       corrected: result.fix.corrected || "",
       notes: result.fix.notes || [],
+      errorCounts: result.fix.errorCounts || null,
       original: result.fix.original || "",
+      analysisRecorded: analysisEnabled,
     });
   }
   for (const line of result.aiMessages || []) {
     if (!String(line.text || "").trim()) continue;
-    next.push({ who: "ai", text: line.text, zh: line.zh || "" });
+    next.push({ who: "ai", text: line.text, zh: line.zh || "", analysisRecorded: analysisEnabled });
   }
   return next;
 }
@@ -106,15 +116,13 @@ export function patchPracticeAnalysis(user, sessionId, analysisEnabled) {
   if (session.status !== "active") {
     return { ok: false, status: 409, body: { error: "session_closed", message: "本局练习已结束" } };
   }
-  if (session.msgs.some((m) => m.who === "me")) {
-    return {
-      ok: false,
-      status: 409,
-      body: { error: "analysis_locked", message: "你已开口后不能再改分析开关" },
-    };
-  }
   const db = getDb();
-  updatePracticeSession(db, sessionId, { analysisEnabled: Boolean(analysisEnabled) });
+  const msgs = session.msgs.map((msg) => ({ ...msg }));
+  if (analysisEnabled && !session.analysisEnabled) {
+    const lastAi = msgs.findLastIndex((msg) => msg.who === "ai");
+    if (lastAi >= 0) msgs[lastAi].analysisRecorded = true;
+  }
+  updatePracticeSession(db, sessionId, { analysisEnabled: Boolean(analysisEnabled), msgs });
   return {
     ok: true,
     status: 200,
@@ -166,7 +174,7 @@ export async function submitTurn(user, sessionId, userText, { wantZh = false } =
 
   if (result.aiError) aiError = result.aiError;
 
-  const msgs = appendMsgs(session.msgs, userText, result);
+  const msgs = appendMsgs(session.msgs, userText, result, session.analysisEnabled);
   const patch = {
     beatIndex: result.beatIndex,
     beatsCompleted: result.beatsCompleted,
@@ -181,7 +189,7 @@ export async function submitTurn(user, sessionId, userText, { wantZh = false } =
   updatePracticeSession(db, sessionId, patch);
 
   let attemptId = null;
-  if (result.done && session.analysisEnabled) {
+  if (result.done && msgs.some((msg) => msg.who === "me" && msg.analysisRecorded)) {
     const closed = getPracticeSession(db, sessionId);
     const attempt = createPracticeAttempt(db, closed, { beatCount: full.turns.length });
     attemptId = attempt.id;

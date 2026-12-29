@@ -1,5 +1,7 @@
 import { AVATAR_MAX_BYTES, saveAvatar, findAvatarFile } from "./avatars.js";
 import { findUserByUsername, getUser, updateUserAccountName, updateUserDisplayName, touchUserAvatar } from "./db.js";
+import { normalizeAccountName } from "./account-name.js";
+import { guestDisplayName } from "./guest-profile.js";
 
 const DISPLAY_NAME_MAX = 24;
 
@@ -21,7 +23,7 @@ export function publicProfile(user) {
     userId: user.id,
     kind: user.kind,
     username: user.username || "",
-    displayName: user.displayName,
+    displayName: user.kind === "guest" ? guestDisplayName() : user.displayName,
     hasCustomAvatar: Boolean(user.hasCustomAvatar),
     avatarUrl: avatarUrlFor(user),
     syncVersion: user.syncVersion,
@@ -32,17 +34,16 @@ export function publicProfile(user) {
 export function handlePatchProfile(_req, userId, body) {
   const user = getUser(userId);
   if (!user) return { status: 404, body: { error: "not_found" } };
-  const next = normalizeDisplayName(body?.displayName);
-  if (!next.ok) return { status: 400, body: { error: "invalid_name", message: next.message } };
   if (user.kind !== "guest") {
-    const username = next.displayName.toLowerCase();
-    if (!/^[a-z0-9_]{3,24}$/.test(username)) return { status: 400, body: { error: "invalid_username", message: "账号名需为 3–24 位英文、数字或下划线。" } };
+    const accountName = normalizeAccountName(body?.displayName);
+    if (!accountName.ok) return { status: 400, body: { error: "invalid_username", message: accountName.message } };
+    const username = accountName.username;
     const taken = findUserByUsername(username);
     if (taken && taken.id !== userId) return { status: 409, body: { error: "username_taken", message: "这个账号名已被使用。" } };
     const updated = updateUserAccountName(userId, username);
     return { status: 200, body: publicProfile(updated) };
   }
-  const updated = updateUserDisplayName(userId, next.displayName);
+  const updated = updateUserDisplayName(userId, guestDisplayName());
   return { status: 200, body: publicProfile(updated) };
 }
 
