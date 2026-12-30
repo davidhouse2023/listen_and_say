@@ -56,19 +56,21 @@ npm run start:static
 
 ## GitHub + Render 公网部署
 
-GitHub Pages 不运行 Node.js/SQLite，请使用仓库根目录的 `render.yaml` 部署完整服务。
+GitHub Pages 不运行 Node.js/SQLite，请使用仓库根目录的 `render.yaml` 部署完整服务。当前配置为 **Render 免费试用版**，没有付费磁盘。
+
+**试用须知：账号、报告和头像保存在临时文件系统，休眠、重启或重新部署后可能被清空。请使用试用账号和独立密码，不要存放重要数据。** 免费服务闲置约 15 分钟会休眠，再次访问可能等待约一分钟；免费额度和政策以 [Render 官方说明](https://render.com/docs/free) 为准。AI 调用费用独立于部署费用。
 
 1. 将部署改动提交并推送到 GitHub。当前 Blueprint 使用 `codex/password-login`；若合并到 `main`，先修改 `render.yaml` 的 `branch`。
-2. 登录 Render，选择 **New → Blueprint**，连接此 GitHub 仓库，审核 `render.yaml`。配置创建的是付费 Web Service 和 1GB 持久化磁盘，请先确认当前费用，不要选择无磁盘的免费服务保存账号数据。
+2. 登录 Render，选择 **New → Blueprint**，连接此 GitHub 仓库并选择 `codex/password-login`，审核 `render.yaml`。确认服务计划为 **Free**、没有磁盘或其他付费资源，再创建服务。
 3. 在环境变量填写 `ZHIPU_API_KEY`；不使用 AI 时可以留空，注册、登录、报告和规则降级仍可用。密钥只填平台设置，不提交 GitHub。
 4. 等待 `npm ci` 构建和 `npm start` 启动。Render 提供 `PORT`、`RENDER_EXTERNAL_URL` 和 HTTPS 地址；服务读取这些配置，无需硬编码域名。
 5. 若启用自定义域名，设置 `PUBLIC_ORIGIN=https://你的域名`（不含路径），重新部署。所有人使用这个地址访问；不要同时从另一个域名发送写请求。
-6. 检查 `/api/health`、注册、登录、练习、报告删除、头像上传。重新部署后检查账号和头像是否保留。浏览器麦克风仍需授权。
+6. 检查 `/api/health`、注册、登录、练习、报告删除、头像上传，然后把 HTTPS 地址分享给试用者。若账号因数据清空无法登录，请重新注册。浏览器麦克风仍需授权。
 
 ### 数据与安全
 
-- `DATA_DIR=/var/data/listen-and-say` 保存 `app.sqlite` 和 `avatars/`；磁盘挂载点为 `/var/data`。本地默认仍使用原 `data/`，不会自动上传本地账号或报告。
-- SQLite 使用 WAL，保持 **一个实例**。平台实例重启不会主动清空挂载数据，但删除磁盘/服务可能丢失数据；定期做平台磁盘快照或 SQLite 在线备份，并验证恢复。不要在运行时只复制 `app.sqlite` 而漏掉 WAL 文件。
+- 免费试用的 `DATA_DIR=/tmp/listen-and-say` 保存临时 `app.sqlite` 和 `avatars/`，不保证持久化。本地默认仍使用原 `data/`，不会自动上传本地账号或报告。
+- SQLite 使用 WAL，保持 **一个实例**。以后需要长期保存时，将服务改为付费计划、挂载持久化磁盘，并把 `DATA_DIR` 指向磁盘目录；定期做磁盘快照或 SQLite 在线备份。不要在运行时只复制 `app.sqlite` 而漏掉 WAL 文件。
 - 静态服务只公开入口、前端 JS/CSS 和图片，拒绝 `.env`、`.git`、服务端、数据库及官方完整剧本。生产 Cookie 使用 Secure；写请求校验公开站点来源；不向客户端暴露内部异常。
 - `/api/chat`、翻译和练习回合要求正式登录。限制每账号每分钟 20 次、每 24 小时 200 次，整实例每 24 小时最多 2000 次；账号登录/注册按连接地址每 15 分钟 20 次，API 每分钟 240 次。返回 429 与 `Retry-After`。
 - 限流存于单实例内存，重启会重置，**不等于供应商账单硬上限**。在智谱平台设置额度/告警，必要时增加网关或共享限流。为避免伪造 IP，不信任任意 `X-Forwarded-For`；云代理下多个用户可能共享连接地址限制，流量扩大前应配置可信网关限流。

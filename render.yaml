@@ -2,7 +2,7 @@ services:
   - type: web
     name: listen-and-say
     runtime: node
-    plan: starter
+    plan: free
     branch: codex/password-login
     buildCommand: npm ci
     startCommand: npm start
@@ -16,14 +16,10 @@ services:
       - key: HOST
         value: 0.0.0.0
       - key: DATA_DIR
-        value: /var/data/listen-and-say
+        value: /tmp/listen-and-say
       - key: COOKIE_SECURE
         value: "1"
       - key: ZHIPU_API_KEY
         sync: false
       - key: ZHIPU_MODEL
         value: glm-4.7-flash
-    disk:
-      name: app-data
-      mountPath: /var/data
-      sizeGB: 1
