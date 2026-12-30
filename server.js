@@ -46,7 +46,7 @@ const MIME = {
 const ZHIPU_API_KEY = process.env.ZHIPU_API_KEY || "";
 const ZHIPU_BASE_URL =
   process.env.ZHIPU_BASE_URL || "https://open.bigmodel.cn/api/paas/v4/chat/completions";
-const ZHIPU_MODEL = process.env.ZHIPU_MODEL || "glm-4.7-flash";
+const ZHIPU_MODEL = process.env.ZHIPU_MODEL || "glm-5.3-flash";
 const ZHIPU_TEMPERATURE = Number(process.env.ZHIPU_TEMPERATURE ?? 0.4);
 const MYMEMORY_URL = "https://api.mymemory.translated.net/get";
 const MYMEMORY_DE = process.env.MYMEMORY_CONTACT_EMAIL || "";

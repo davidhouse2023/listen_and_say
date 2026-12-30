@@ -20,7 +20,7 @@ export async function zhipuChatCompletions(body) {
   const ZHIPU_API_KEY = zhipuKey();
   const ZHIPU_BASE_URL =
     envStr("ZHIPU_BASE_URL", "https://open.bigmodel.cn/api/paas/v4/chat/completions");
-  const ZHIPU_MODEL = envStr("ZHIPU_MODEL", "glm-4.7-flash");
+  const ZHIPU_MODEL = envStr("ZHIPU_MODEL", "glm-5.3-flash");
   const ZHIPU_TEMPERATURE = Number(process.env.ZHIPU_TEMPERATURE ?? 0.4);
   if (!ZHIPU_API_KEY) {
     const err = new Error(zhipuAiUnavailableMessage());

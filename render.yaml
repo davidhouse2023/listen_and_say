@@ -22,4 +22,4 @@ services:
       - key: ZHIPU_API_KEY
         sync: false
       - key: ZHIPU_MODEL
-        value: glm-4.7-flash
+        value: glm-5.3-flash
